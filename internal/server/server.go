@@ -1,0 +1,107 @@
+// Package server 是网关的 HTTP 服务。目前提供管理接口与控制台页面，
+// 请求转发与消息体转换等网关能力随后续功能加入。
+package server
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"time"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/config"
+)
+
+// shutdownTimeout 是收到退出信号后，等待在途请求处理完的最长时间。
+const shutdownTimeout = 10 * time.Second
+
+// Options 是创建服务所需的依赖。
+type Options struct {
+	// Config 是网关配置，目前只用其中的监听地址。
+	Config config.Config
+	// Logger 用于访问日志与运行日志，为 nil 时使用 slog.Default()。
+	Logger *slog.Logger
+	// Web 是控制台的前端构建产物；为 nil 表示没有构建前端，页面请求会得到 503 与构建指引。
+	Web fs.FS
+	// Version 是网关版本号，原样展示在系统信息里。
+	Version string
+}
+
+// Server 是一个可运行的 HTTP 服务实例。
+type Server struct {
+	config    config.Config
+	logger    *slog.Logger
+	handler   http.Handler
+	version   string
+	startedAt time.Time
+}
+
+// New 创建服务实例；路由与中间件在这里装配。
+func New(opts Options) *Server {
+	logger := opts.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	s := &Server{
+		config:    opts.Config,
+		logger:    logger,
+		version:   opts.Version,
+		startedAt: time.Now(),
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+healthPath, s.handleHealth)
+	mux.HandleFunc("GET "+systemInfoPath, s.handleSystemInfo)
+	// 管理接口没有命中的路径统一回 JSON 404，不落到控制台页面的兜底。
+	// 这一条和下面的 "/" 都不限定方法：ServeMux 不允许「限定方法但路径更宽」与「路径更窄但不限方法」的两条规则并存
+	mux.HandleFunc("/api/", handleAPINotFound)
+	// 其余地址交给控制台（单页应用）。之后的数据面接口（如 /v1/chat/completions）挂在根路径下，
+	// 注册之后比这条更具体，自然优先
+	mux.Handle("/", spaHandler(opts.Web))
+
+	s.handler = s.withLogging(s.withRecovery(mux))
+	return s
+}
+
+// Handler 返回服务完整的处理链（含中间件），主要供测试使用。
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+// Run 监听并服务，直到 ctx 被取消或监听出错。
+func (s *Server) Run(ctx context.Context) error {
+	httpSrv := &http.Server{
+		Addr:              s.config.Server.Addr,
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		// 不设 WriteTimeout：之后的流式响应会长时间占用一个连接
+	}
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- httpSrv.ListenAndServe()
+	}()
+
+	s.logger.Info("HTTP 服务已启动", "addr", httpSrv.Addr, "version", s.version)
+
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return fmt.Errorf("HTTP 服务异常退出: %w", err)
+	case <-ctx.Done():
+	}
+
+	// Shutdown 会等在途请求处理完再返回；期间不再接收新请求
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	defer cancel()
+	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("等待在途请求结束: %w", err)
+	}
+	s.logger.Info("HTTP 服务已停止")
+	return nil
+}

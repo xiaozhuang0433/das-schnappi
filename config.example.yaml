@@ -1,0 +1,17 @@
+# das-schnappi 配置示例。
+# 复制为 config.yaml（与可执行文件同目录，或启动时用 -config 指定路径）后按需修改；config.yaml 不进仓库。
+# 没有配置文件时全部使用默认值，也就是下面这些内容。
+#
+# 优先级从低到高：默认值 < 本文件 < 环境变量（SCHNAPPI_ADDR / SCHNAPPI_LOG_LEVEL / SCHNAPPI_LOG_FORMAT）。
+# 字段名写错会在启动时报错，不会被悄悄忽略。
+# 上游、路由、转换规则等配置项随后续功能加入。
+
+server:
+  # HTTP 监听地址：":8787" 监听全部网卡，"127.0.0.1:8787" 只监听本机
+  addr: ":8787"
+
+log:
+  # 最低输出级别：debug / info / warn / error
+  level: info
+  # 输出格式：text（便于人读）或 json（便于日志采集）
+  format: text

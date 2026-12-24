@@ -1,0 +1,155 @@
+package config
+
+import (
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeConfig 在临时目录里写一份配置文件，返回它的路径。
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatalf("写配置文件: %v", err)
+	}
+	return path
+}
+
+func TestLoad_NoFileUsesDefaults(t *testing.T) {
+	cfg, fromFile, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	if fromFile {
+		t.Error("没有指定配置文件时 fromFile 应为 false")
+	}
+	if want := Default(); cfg != want {
+		t.Errorf("配置应为默认值，实际 %+v，期望 %+v", cfg, want)
+	}
+}
+
+func TestLoad_MissingFileIsNotAnError(t *testing.T) {
+	cfg, fromFile, err := Load(filepath.Join(t.TempDir(), "不存在.yaml"))
+	if err != nil {
+		t.Fatalf("配置文件不存在不应报错，实际: %v", err)
+	}
+	if fromFile {
+		t.Error("配置文件不存在时 fromFile 应为 false")
+	}
+	if cfg.Server.Addr != ":8787" {
+		t.Errorf("Addr 应为默认值 :8787，实际 %q", cfg.Server.Addr)
+	}
+}
+
+func TestLoad_FileOverridesDefaults(t *testing.T) {
+	path := writeConfig(t, "server:\n  addr: 127.0.0.1:9000\nlog:\n  level: debug\n")
+	cfg, fromFile, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	if !fromFile {
+		t.Error("读到配置文件时 fromFile 应为 true")
+	}
+	if cfg.Server.Addr != "127.0.0.1:9000" {
+		t.Errorf("Addr = %q，期望 127.0.0.1:9000", cfg.Server.Addr)
+	}
+	if cfg.Log.Level != "debug" {
+		t.Errorf("Log.Level = %q，期望 debug", cfg.Log.Level)
+	}
+	// 文件里没写的项保持默认值
+	if cfg.Log.Format != FormatText {
+		t.Errorf("Log.Format = %q，期望默认值 text", cfg.Log.Format)
+	}
+}
+
+func TestLoad_EmptyFileKeepsDefaults(t *testing.T) {
+	cfg, fromFile, err := Load(writeConfig(t, ""))
+	if err != nil {
+		t.Fatalf("空配置文件不应报错，实际: %v", err)
+	}
+	if !fromFile {
+		t.Error("空文件也是存在的文件，fromFile 应为 true")
+	}
+	if cfg != Default() {
+		t.Errorf("空文件应得到默认配置，实际 %+v", cfg)
+	}
+}
+
+func TestLoad_EnvOverridesFile(t *testing.T) {
+	t.Setenv(EnvAddr, "127.0.0.1:7000")
+	t.Setenv(EnvLogLevel, "warn")
+	t.Setenv(EnvLogFormat, FormatJSON)
+	path := writeConfig(t, "server:\n  addr: ':9000'\nlog:\n  level: error\n")
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	if cfg.Server.Addr != "127.0.0.1:7000" {
+		t.Errorf("环境变量应覆盖配置文件，Addr = %q", cfg.Server.Addr)
+	}
+	if cfg.Log.Level != "warn" || cfg.Log.Format != FormatJSON {
+		t.Errorf("环境变量应覆盖配置文件，Log = %+v", cfg.Log)
+	}
+}
+
+func TestLoad_EmptyEnvIsIgnored(t *testing.T) {
+	t.Setenv(EnvAddr, "")
+	cfg, _, err := Load("")
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	if cfg.Server.Addr != ":8787" {
+		t.Errorf("空环境变量不应生效，Addr = %q", cfg.Server.Addr)
+	}
+}
+
+func TestLoad_RejectsBadValues(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    string
+	}{
+		{"未知字段", "serve:\n  addr: ':9000'\n", "field serve not found"},
+		{"日志级别不合法", "log:\n  level: verbose\n", "log.level"},
+		{"日志格式不合法", "log:\n  format: xml\n", "log.format"},
+		{"监听地址为空", "server:\n  addr: ''\n", "server.addr"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, _, err := Load(writeConfig(t, tt.content))
+			if err == nil {
+				t.Fatalf("期望报错，实际没有")
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("错误信息应包含 %q，实际: %v", tt.want, err)
+			}
+		})
+	}
+}
+
+func TestLoad_RejectsBadEnvValue(t *testing.T) {
+	t.Setenv(EnvLogLevel, "verbose")
+	if _, _, err := Load(""); err == nil {
+		t.Fatal("环境变量给出不合法的日志级别时应报错")
+	}
+}
+
+func TestSlogLevel(t *testing.T) {
+	tests := map[string]slog.Level{
+		"debug": slog.LevelDebug,
+		"info":  slog.LevelInfo,
+		"warn":  slog.LevelWarn,
+		"error": slog.LevelError,
+	}
+	for name, want := range tests {
+		if got := (LogConfig{Level: name}).SlogLevel(); got != want {
+			t.Errorf("SlogLevel(%q) = %v，期望 %v", name, got, want)
+		}
+	}
+	if got := (LogConfig{Level: "nope"}).SlogLevel(); got != slog.LevelInfo {
+		t.Errorf("不合法的级别应回退到 info，实际 %v", got)
+	}
+}
