@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 	"go.yaml.in/yaml/v3"
 )
@@ -29,13 +30,15 @@ const (
 	FormatJSON = "json"
 )
 
-// Config 是网关的全部配置。目前有服务、日志、上游三块，
+// Config 是网关的全部配置。目前有服务、日志、上游、登录四块，
 // 路由、转换规则等随后续功能逐项加入。
 type Config struct {
 	Server ServerConfig `yaml:"server"`
 	Log    LogConfig    `yaml:"log"`
 	// Upstreams 是接入网关的 AI 服务，按配置顺序排列；取值是否合法由 upstream.NewManager 校验。
 	Upstreams []upstream.Upstream `yaml:"upstreams"`
+	// Auth 是控制台的登录账号；取值是否合法由 auth.New 校验。
+	Auth auth.Config `yaml:"auth"`
 }
 
 // ServerConfig 是 HTTP 服务自身的配置。

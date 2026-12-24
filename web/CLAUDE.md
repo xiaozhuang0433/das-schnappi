@@ -30,26 +30,40 @@ src/
 ├── main.ts                       挂载 Vue 应用与路由
 ├── App.vue                       顶层 <RouterView />
 ├── router/index.ts               路由表、占位路由的生成、document.title 同步
-├── types/                        接口与通用类型（system.ts / upstream.ts / icon.ts）
-├── api/                          HTTP 封装（http.ts）与各接口的请求函数（system.ts / upstream.ts）
-├── composables/                  通用逻辑（useClipboard / useBlink）
+├── types/                        接口与通用类型（system.ts / upstream.ts / auth.ts / icon.ts）
+├── api/                          HTTP 封装（http.ts）与各接口的请求函数（system.ts / upstream.ts / auth.ts）
+├── composables/                  共享状态与通用逻辑（useSession / useClipboard / useBlink）
 ├── utils/nav.ts                  顶部菜单 TOP_NAV：菜单、路由、占位页的标题与说明的唯一来源
 ├── utils/format.ts               时间、运行时长、文件大小的格式化
 ├── styles/index.css              Tailwind 入口、公共组件类（.panel/.btn/.field/.chip…）、过渡类
 ├── layouts/AppShell.vue          页面外壳：AppHeader + <RouterView>
 ├── components/
-│   ├── AppHeader.vue             公共顶栏：品牌 + 菜单（右侧留 #status 插槽）
+│   ├── AppHeader.vue             公共顶栏：品牌 + 菜单 + 账号菜单（右侧留 #status 插槽）
 │   ├── AppIcon.vue               图标集（图标名见 types/icon.ts）
 │   ├── UpstreamCard.vue          上游卡片：连通性探测 + 模型列表（窄屏竖排、宽屏表格）
 │   ├── ConfirmDialog.vue         公共确认弹窗（替代浏览器原生 confirm）
 │   ├── ToastStack.vue            公共轻提示（各页面自己维护 toasts 数组，传进来渲染）
 │   └── mascots/                  概览页的几何角色（HomeMascots）
 └── pages/
+    ├── LoginPage.vue             登录页（/login，不需要登录就能访问）
     ├── OverviewPage.vue          概览（/）：网关运行信息 + 功能模块清单
     ├── UpstreamsPage.vue         上游（/upstreams）：配置里的上游及其状态、模型
     ├── ModulePlaceholderPage.vue 还没有实现的功能模块的占位页（标题与说明取自路由 meta）
     └── NotFoundPage.vue          404 兜底
 ```
+
+## 登录态、角色与权限（改动前先读）
+
+- 服务端没有配置登录账号时不启用登录：路由照常放行，顶栏不显示账号菜单，概览页顶部提示「没有启用登录」。
+- `GET /api/auth/session` 有三种结果：没有启用登录（`enabled: false`）、没登录（401）、已登录（`enabled: true` 加 `username`）。
+- **每次切页都会向服务端确认一次登录态**（路由守卫里的 `ensureSession()`，见 `composables/useSession.ts`，不在前端缓存）：
+  网关重启后会话就没了，这个人下一次切页就会被送回登录页。不要为了省请求把结果缓存起来；
+  **只有服务端回 401 才算没登录**，网络异常时沿用上一次的结果（不因为一次抖动把人踢去登录页）
+- 不需要登录的页面，路由写 `meta: { public: true }`（目前只有登录页）。被送到登录页时会带上 `?next=<原地址>`，
+  登录页只接受以 `/` 开头且不是 `//` 开头的本站地址
+- 登录靠 Cookie，浏览器会自动带上，所以服务端会拒绝两类写请求（防跨站伪造）：`Content-Type` 不是 `application/json` 的，
+  以及带着别的站点的 `Origin` 的。**发写请求一律用 `api/http.ts` 的 `jsonBody()`**，不要用表单提交
+- 账号和密码都在服务端的配置文件里（`auth.users`）：前端没有修改密码、管理用户的页面，顶栏的账号菜单里只有退出登录
 
 ## 新增一个功能模块的页面
 

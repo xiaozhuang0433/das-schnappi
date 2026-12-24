@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/server"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
@@ -28,9 +29,26 @@ func main() {
 }
 
 func run(args []string) error {
+	// 子命令：生成密码哈希
+	if len(args) > 0 && args[0] == "passwd" {
+		return runPasswd(args[1:])
+	}
+
 	flags := flag.NewFlagSet("schnappi", flag.ContinueOnError)
 	configPath := flags.String("config", "config.yaml", "配置文件路径（YAML）。文件不存在时只用默认值和环境变量")
 	showVersion := flags.Bool("version", false, "输出版本号后退出")
+	flags.Usage = func() {
+		out := flags.Output()
+		fmt.Fprintln(out, `das-schnappi 是 AI 网关，这个程序是它的服务端。
+
+用法：
+  schnappi [参数]     启动服务
+  schnappi passwd     生成控制台账号的密码哈希（写进配置的 auth.users）
+  schnappi -version   输出版本号
+
+启动服务的参数：`)
+		flags.PrintDefaults()
+	}
 	if err := flags.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -63,6 +81,17 @@ func run(args []string) error {
 	}
 	logger.Info("已配置的上游", "count", len(cfg.Upstreams))
 
+	// 登录账号：配置了至少一个账号才启用登录
+	accounts, err := auth.New(cfg.Auth)
+	if err != nil {
+		return err
+	}
+	if accounts.Enabled() {
+		logger.Info("已启用控制台登录", "accounts", len(cfg.Auth.Users))
+	} else {
+		logger.Warn("没有配置登录账号（auth.users），控制台和管理接口没有鉴权，不要把它暴露到不可信的网络")
+	}
+
 	webFS, err := web.Dist()
 	if err != nil {
 		return fmt.Errorf("读取控制台页面: %w", err)
@@ -78,6 +107,7 @@ func run(args []string) error {
 		Web:       webFS,
 		Version:   version,
 		Upstreams: upstreams,
+		Auth:      accounts,
 	}).Run(ctx)
 }
 

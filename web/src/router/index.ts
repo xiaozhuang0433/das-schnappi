@@ -1,9 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router';
 import AppShell from '@/layouts/AppShell.vue';
+import LoginPage from '@/pages/LoginPage.vue';
 import ModulePlaceholderPage from '@/pages/ModulePlaceholderPage.vue';
 import NotFoundPage from '@/pages/NotFoundPage.vue';
 import OverviewPage from '@/pages/OverviewPage.vue';
 import UpstreamsPage from '@/pages/UpstreamsPage.vue';
+import { ensureSession } from '@/composables/useSession';
 import { TOP_NAV } from '@/utils/nav';
 
 declare module 'vue-router' {
@@ -12,8 +14,10 @@ declare module 'vue-router' {
     nav?: string;
     /** 页面标题，显示在浏览器标签页上 */
     title?: string;
-    /** 占位页上的说明 */
+    /** 一句话说明：概览页的模块清单里显示；还没有实现的模块，占位页上也显示它 */
     description?: string;
+    /** 不需要登录就能访问的页面（登录页） */
+    public?: boolean;
   }
 }
 
@@ -29,6 +33,12 @@ const placeholderRoutes = TOP_NAV.filter((item) => item.pending).map((item) => (
 export const router = createRouter({
   history: createWebHistory(),
   routes: [
+    {
+      path: '/login',
+      name: 'login',
+      component: LoginPage,
+      meta: { public: true, title: '登录' },
+    },
     {
       path: '/',
       component: AppShell,
@@ -56,6 +66,16 @@ export const router = createRouter({
     },
   ],
   scrollBehavior: () => ({ top: 0 }),
+});
+
+router.beforeEach(async (to) => {
+  if (to.meta.public) return true;
+  // 每次切页都向服务端确认一次登录态（不在前端缓存）。服务端没有启用登录时它总是放行
+  const ok = await ensureSession();
+  if (!ok) {
+    return { path: '/login', query: { next: to.fullPath } };
+  }
+  return true;
 });
 
 router.afterEach((to) => {

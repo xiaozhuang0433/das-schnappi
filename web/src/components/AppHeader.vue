@@ -1,12 +1,54 @@
 <script setup lang="ts">
-import { RouterLink } from 'vue-router';
+import { computed, onMounted, onUnmounted, ref } from 'vue';
+import { RouterLink, useRouter } from 'vue-router';
 import AppIcon from '@/components/AppIcon.vue';
+import { useSession } from '@/composables/useSession';
 import { TOP_NAV } from '@/utils/nav';
 
 // active 是当前页对应的菜单项（路由的 meta.nav），顶栏据此高亮
 defineProps<{
   active: string;
 }>();
+
+const router = useRouter();
+// user 有值才显示右上角的账号菜单（没有启用登录时它一直是 null）
+const { user, logout } = useSession();
+
+// ---------- 右上角的账号菜单 ----------
+const menuOpen = ref(false);
+const loggingOut = ref(false);
+const userMenuRef = ref<HTMLElement | null>(null);
+const avatarChar = computed(() => user.value?.[0]?.toUpperCase() || '');
+
+function onDocClick(e: MouseEvent) {
+  // 点到菜单外面就收起
+  if (menuOpen.value && userMenuRef.value && !userMenuRef.value.contains(e.target as Node)) {
+    menuOpen.value = false;
+  }
+}
+
+function onKeyDown(e: KeyboardEvent) {
+  if (e.key === 'Escape') menuOpen.value = false;
+}
+
+onMounted(() => {
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onKeyDown);
+});
+
+onUnmounted(() => {
+  document.removeEventListener('click', onDocClick);
+  document.removeEventListener('keydown', onKeyDown);
+});
+
+async function doLogout(): Promise<void> {
+  if (loggingOut.value) return;
+  loggingOut.value = true;
+  menuOpen.value = false;
+  await logout();
+  await router.replace('/login');
+  loggingOut.value = false;
+}
 </script>
 
 <!-- 浮层（弹窗、提示）不要放进 <header> 里面：顶栏带背景模糊（backdrop-filter），fixed 定位的子元素会被它框住 -->
@@ -43,9 +85,48 @@ defineProps<{
         </nav>
       </div>
 
-      <!-- 右侧：留给状态展示（由页面通过插槽放入） -->
+      <!-- 右侧：状态展示的插槽 + 当前登录的账号 -->
       <div class="flex items-center gap-2.5 shrink-0">
         <slot name="status"></slot>
+
+        <div v-if="user" ref="userMenuRef" class="relative">
+          <button
+            type="button"
+            :aria-expanded="menuOpen"
+            aria-haspopup="menu"
+            class="flex items-center gap-2 pl-1.5 pr-2.5 py-1 rounded-full border border-slate-200/80 bg-white hover:bg-slate-50 hover:border-slate-300 transition-colors"
+            @click="menuOpen = !menuOpen"
+          >
+            <span class="w-6 h-6 rounded-full bg-brand-soft text-brand text-xs font-semibold flex items-center justify-center" aria-hidden="true">{{ avatarChar }}</span>
+            <span class="text-[13px] font-medium text-slate-700 max-w-[120px] truncate">{{ user }}</span>
+            <svg class="w-3.5 h-3.5 text-slate-400 transition-transform duration-150" :class="menuOpen ? 'rotate-180' : ''" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="m6 9 6 6 6-6" />
+            </svg>
+          </button>
+
+          <div
+            v-show="menuOpen"
+            role="menu"
+            aria-label="账号菜单"
+            class="absolute right-0 mt-2 w-52 rounded-xl bg-white border border-slate-200/90 shadow-lg shadow-slate-900/5 py-1.5 z-40"
+          >
+            <!-- 密码在配置文件里改，所以这里只有退出 -->
+            <button
+              type="button"
+              role="menuitem"
+              :disabled="loggingOut"
+              class="w-full flex items-center gap-2 px-3.5 py-2 text-[13px] text-red-600 hover:bg-red-50 transition-colors text-left disabled:opacity-50"
+              @click="doLogout"
+            >
+              <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                <polyline points="16 17 21 12 16 7" />
+                <line x1="21" y1="12" x2="9" y2="12" />
+              </svg>
+              <span>{{ loggingOut ? '正在退出…' : '退出登录' }}</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
 

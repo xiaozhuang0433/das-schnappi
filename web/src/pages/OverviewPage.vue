@@ -4,10 +4,13 @@ import { RouterLink } from 'vue-router';
 import { fetchSystemInfo } from '@/api/system';
 import AppIcon from '@/components/AppIcon.vue';
 import HomeMascots from '@/components/mascots/HomeMascots.vue';
+import { useSession } from '@/composables/useSession';
 import type { SystemInfo } from '@/types/system';
 import { formatTime, formatUptime } from '@/utils/format';
 import { TOP_NAV } from '@/utils/nav';
 
+// loginEnabled 为 false 表示服务端没有配置登录账号
+const { loginEnabled } = useSession();
 const info = ref<SystemInfo | null>(null);
 const loading = ref(true);
 const error = ref('');
@@ -46,6 +49,17 @@ onMounted(load);
 
 <template>
   <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-6 sm:pt-10 pb-12 space-y-10">
+    <!-- 没有启用登录时提醒一句：能打开这个页面的人都能管理网关 -->
+    <div
+      v-if="loginEnabled === false"
+      class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
+      role="status"
+    >
+      <span class="font-medium">没有启用登录。</span>任何能访问到这个页面的人都能管理网关，只在本机或可信的内网里这样用。
+      要启用，在 <code class="font-mono">config.yaml</code> 的 <code class="font-mono">auth.users</code> 里配置账号，方法见
+      <code class="font-mono">config.example.yaml</code>。
+    </div>
+
     <!-- 顶部：名称与一句话介绍 -->
     <section class="grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-10 items-center">
       <div class="lg:col-span-7">

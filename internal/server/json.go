@@ -10,6 +10,11 @@ type errorBody struct {
 	Message string `json:"error"`
 }
 
+// okBody 是只需要表示「成功」的写接口的响应。
+type okBody struct {
+	OK bool `json:"ok"`
+}
+
 // writeJSON 以 JSON 写出响应。
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

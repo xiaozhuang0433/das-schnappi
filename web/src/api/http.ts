@@ -9,11 +9,11 @@ export class HttpError extends Error {
   }
 }
 
-/** 发 GET 请求并解析 JSON 响应；网络异常或非 2xx 时抛出 HttpError */
-export async function requestJson<T>(url: string): Promise<T> {
+/** 发请求并解析 JSON 响应；网络异常或非 2xx 时抛出 HttpError */
+export async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   let resp: Response;
   try {
-    resp = await fetch(url, { credentials: 'same-origin' });
+    resp = await fetch(url, { credentials: 'same-origin', ...init });
   } catch {
     throw new HttpError(0, '网络异常，请稍后重试');
   }
@@ -24,4 +24,9 @@ export async function requestJson<T>(url: string): Promise<T> {
     throw new HttpError(resp.status, detail || resp.statusText || `请求失败（HTTP ${resp.status}）`);
   }
   return data as T;
+}
+
+/** 构造一个发 JSON 的请求 */
+export function jsonBody(method: string, body: unknown): RequestInit {
+  return { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) };
 }

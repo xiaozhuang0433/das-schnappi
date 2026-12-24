@@ -1,6 +1,6 @@
 # das-schnappi 配置示例。
 # 复制为 config.yaml（与可执行文件同目录，或启动时用 -config 指定路径）后按需修改；config.yaml 不进仓库。
-# 没有配置文件时全部使用默认值（也就是去掉本文件里 upstreams 之外的内容）。
+# 没有配置文件时全部使用默认值（也就是去掉本文件里 upstreams 和 auth 之外的内容）。
 #
 # 优先级从低到高：默认值 < 本文件 < 环境变量（SCHNAPPI_ADDR / SCHNAPPI_LOG_LEVEL / SCHNAPPI_LOG_FORMAT）。
 # 字段名写错会在启动时报错，不会被悄悄忽略。
@@ -38,3 +38,17 @@ upstreams:
 # 网关跑在容器里时注意：127.0.0.1 指的是容器自己，连不到宿主机上的 Ollama。
 # 把 baseUrl 改成 http://host.docker.internal:11434（Docker Desktop 和 OrbStack 都支持这个名字）。
 # 要连另一台机器上的 Ollama，那边的 Ollama 得监听本机以外的地址（给它设置 OLLAMA_HOST=0.0.0.0）。
+
+# 控制台的登录账号。这一段不写（或者 users 留空）就不启用登录：任何能访问到控制台的人都能管理网关，
+# 只适合在本机或可信的内网里这样用。启用分两步：
+#   1. 生成密码的哈希（会提示输入两遍密码，输入时不回显）：
+#        ./bin/schnappi passwd
+#        docker run --rm -it das-schnappi passwd
+#   2. 取消下面几行的注释，把生成的哈希填进去，然后重启网关
+#
+# 登录后 7 天内有过操作就不用重新登录；网关重启后需要重新登录。
+# 密码忘了就重新生成一个哈希替换掉；要加账号就在 users 下面再写一条。
+# auth:
+#   users:
+#     - username: admin
+#       passwordHash: "$2a$10$这里换成上一步生成的哈希"

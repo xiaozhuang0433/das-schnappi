@@ -1,4 +1,4 @@
-// Package server 是网关的 HTTP 服务。目前提供管理接口与控制台页面，
+// Package server 是网关的 HTTP 服务。目前提供管理接口、登录和控制台页面，
 // 请求转发与消息体转换等网关能力随后续功能加入。
 package server
 
@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
@@ -30,6 +31,8 @@ type Options struct {
 	Version string
 	// Upstreams 是已配置的上游；为 nil 时上游相关的接口按「没有配置上游」处理。
 	Upstreams *upstream.Manager
+	// Auth 是控制台的登录账号；为 nil 或没有账号时不启用登录，管理接口不需要登录就能访问。
+	Auth *auth.Manager
 }
 
 // Server 是一个可运行的 HTTP 服务实例。
@@ -40,6 +43,7 @@ type Server struct {
 	version   string
 	startedAt time.Time
 	upstreams *upstream.Manager
+	auth      *auth.Manager
 }
 
 // New 创建服务实例；路由与中间件在这里装配。
@@ -60,11 +64,16 @@ func New(opts Options) *Server {
 		version:   opts.Version,
 		startedAt: time.Now(),
 		upstreams: upstreams,
+		auth:      opts.Auth,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+healthPath, s.handleHealth)
 	mux.HandleFunc("GET "+systemInfoPath, s.handleSystemInfo)
+	// 登录相关的接口不要求会话：登录本身、查询登录态（没登录时回 401）、退出
+	mux.HandleFunc("GET /api/auth/session", s.handleSession)
+	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
+	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
 	mux.HandleFunc("GET "+upstreamsPath, s.handleUpstreamList)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/status", s.handleUpstreamStatus)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/models", s.handleUpstreamModels)
@@ -75,7 +84,8 @@ func New(opts Options) *Server {
 	// 注册之后比这条更具体，自然优先
 	mux.Handle("/", spaHandler(opts.Web))
 
-	s.handler = s.withLogging(s.withRecovery(mux))
+	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话 → 路由
+	s.handler = s.withLogging(s.withRecovery(withSameOrigin(s.withLogin(mux))))
 	return s
 }
 
