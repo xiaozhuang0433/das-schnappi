@@ -30,6 +30,9 @@ async function load(): Promise<void> {
   }
 }
 
+// 拿到系统信息之后，一个密钥都没有就提示。加载中和加载失败时不提示，免得闪出一条不属实警告
+const apiKeysMissing = computed(() => info.value !== null && info.value.apiKeys === 0);
+
 // 能拿到这份信息就说明网关在正常应答
 const rows = computed(() => {
   if (!info.value) return [];
@@ -38,6 +41,7 @@ const rows = computed(() => {
     { label: '版本', value: info.value.version },
     { label: '监听地址', value: info.value.addr },
     { label: '对话接口', value: 'POST /v1/chat/completions' },
+    { label: '调用密钥', value: info.value.apiKeys > 0 ? `已配置 ${info.value.apiKeys} 个` : '未配置' },
     { label: '启动时间', value: formatTime(info.value.startedAt) },
     { label: '已运行', value: formatUptime(info.value.uptimeSeconds) },
     { label: '日志级别', value: info.value.logLevel },
@@ -50,15 +54,26 @@ onMounted(load);
 
 <template>
   <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-6 sm:pt-10 pb-12 space-y-10">
-    <!-- 没有启用登录时提醒一句：能打开这个页面的人都能管理网关 -->
-    <div
-      v-if="loginEnabled === false"
-      class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
-      role="status"
-    >
-      <span class="font-medium">没有启用登录。</span>任何能访问到这个页面的人都能管理网关，只在本机或可信的内网里这样用。
-      要启用，在 <code class="font-mono">config.yaml</code> 的 <code class="font-mono">auth.users</code> 里配置账号，方法见
-      <code class="font-mono">config.example.yaml</code>。
+    <!-- 没有启用登录、没有配置调用密钥时各提醒一句：能访问到网关的人都能管理它、调用上游的模型 -->
+    <div v-if="loginEnabled === false || apiKeysMissing" class="space-y-3">
+      <div
+        v-if="loginEnabled === false"
+        class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
+        role="status"
+      >
+        <span class="font-medium">没有启用登录。</span>任何能访问到这个页面的人都能管理网关，只在本机或可信的内网里这样用。
+        要启用，在 <code class="font-mono">config.yaml</code> 的 <code class="font-mono">auth.users</code> 里配置账号，方法见
+        <code class="font-mono">config.example.yaml</code>。
+      </div>
+      <div
+        v-if="apiKeysMissing"
+        class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
+        role="status"
+      >
+        <span class="font-medium">对话接口没有鉴权。</span>没有配置调用密钥，任何能访问到网关端口的人都能通过它调用上游的模型，
+        只在本机或可信的内网里这样用。要启用，用 <code class="font-mono">schnappi apikey</code> 生成密钥，
+        把它给出的配置片段写进 <code class="font-mono">config.yaml</code> 的 <code class="font-mono">apiKeys</code>，然后重启网关。
+      </div>
     </div>
 
     <!-- 顶部：名称与一句话介绍 -->

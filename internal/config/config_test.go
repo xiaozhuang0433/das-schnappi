@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
@@ -130,6 +131,30 @@ upstreams:
 	}
 	if !reflect.DeepEqual(cfg.Upstreams, want) {
 		t.Errorf("Upstreams = %+v，期望 %+v", cfg.Upstreams, want)
+	}
+}
+
+func TestLoad_APIKeys(t *testing.T) {
+	path := writeConfig(t, `
+apiKeys:
+  - name: 我的笔记本
+    keyHash: 3f7a1c90e5b24d6a8c0f1e2d3b4a5968778695a4b3c2d1e0f9a8b7c6d5e4f3a2
+`)
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	want := []auth.APIKey{{Name: "我的笔记本", KeyHash: "3f7a1c90e5b24d6a8c0f1e2d3b4a5968778695a4b3c2d1e0f9a8b7c6d5e4f3a2"}}
+	if !reflect.DeepEqual(cfg.APIKeys, want) {
+		t.Errorf("APIKeys = %+v，期望 %+v", cfg.APIKeys, want)
+	}
+}
+
+// 把密钥的明文直接写进配置是最容易犯的错：字段名对不上时要在启动时报出来，而不是悄悄忽略。
+func TestLoad_RejectsUnknownAPIKeyField(t *testing.T) {
+	_, _, err := Load(writeConfig(t, "apiKeys:\n  - name: laptop\n    key: sk-0123456789\n"))
+	if err == nil || !strings.Contains(err.Error(), "field key not found") {
+		t.Fatalf("密钥里写错的字段名应报错，实际: %v", err)
 	}
 }
 

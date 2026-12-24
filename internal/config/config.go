@@ -30,7 +30,7 @@ const (
 	FormatJSON = "json"
 )
 
-// Config 是网关的全部配置。目前有服务、日志、上游、登录四块，
+// Config 是网关的全部配置。目前有服务、日志、上游、登录、调用密钥五块，
 // 路由、转换规则等随后续功能逐项加入。
 type Config struct {
 	Server ServerConfig `yaml:"server"`
@@ -39,6 +39,8 @@ type Config struct {
 	Upstreams []upstream.Upstream `yaml:"upstreams"`
 	// Auth 是控制台的登录账号；取值是否合法由 auth.New 校验。
 	Auth auth.Config `yaml:"auth"`
+	// APIKeys 是调用方访问对话接口用的密钥；取值是否合法由 auth.NewKeys 校验。
+	APIKeys []auth.APIKey `yaml:"apiKeys"`
 }
 
 // ServerConfig 是 HTTP 服务自身的配置。

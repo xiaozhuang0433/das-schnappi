@@ -9,6 +9,35 @@ import (
 	"time"
 )
 
+// requestInfo 是一次请求里逐渐收集到的信息：请求 ID 一开始就有，调用密钥的名称在校验之后才有。
+type requestInfo struct {
+	id     string
+	caller string
+}
+
+type requestInfoKey struct{}
+
+// infoOf 取这次请求的信息；处理链不是从 withLogging 的后面进来时可能为 nil。
+func infoOf(ctx context.Context) *requestInfo {
+	info, _ := ctx.Value(requestInfoKey{}).(*requestInfo)
+	return info
+}
+
+// requestID 取这次请求的 ID（访问日志里用的那个，也写在 X-Request-Id 响应头里）。
+func requestID(ctx context.Context) string {
+	if info := infoOf(ctx); info != nil {
+		return info.id
+	}
+	return ""
+}
+
+// setCaller 记下这次请求用的是哪个调用密钥，访问日志里会带上。
+func setCaller(ctx context.Context, name string) {
+	if info := infoOf(ctx); info != nil {
+		info.caller = name
+	}
+}
+
 // statusRecorder 记录响应状态码，供访问日志使用。
 type statusRecorder struct {
 	http.ResponseWriter
@@ -32,13 +61,12 @@ func (r *statusRecorder) Unwrap() http.ResponseWriter {
 // 并在请求结束时记一条访问日志。
 func (s *Server) withLogging(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestID := rand.Text()
-		w.Header().Set("X-Request-Id", requestID)
+		info := &requestInfo{id: rand.Text()}
+		// 后面的处理函数从 ctx 里取请求 ID，用它生成对话响应的 id
+		r = r.WithContext(context.WithValue(r.Context(), requestInfoKey{}, info))
+		w.Header().Set("X-Request-Id", info.id)
 
 		rec := &statusRecorder{ResponseWriter: w}
-		// 把请求 ID 放进 ctx：处理函数生成对话响应的 id 时要用
-		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, requestID))
-
 		start := time.Now()
 		next.ServeHTTP(rec, r)
 
@@ -55,22 +83,21 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 			level = slog.LevelDebug
 		}
 		if s.logger.Enabled(r.Context(), level) {
-			s.logger.LogAttrs(r.Context(), level, "HTTP 请求",
-				slog.String("requestId", requestID),
+			// 耗时用毫秒：slog 的 JSON 输出会把 time.Duration 写成纳秒整数，不好读
+			attrs := []slog.Attr{
+				slog.String("requestId", info.id),
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
 				slog.Int("status", status),
 				slog.Float64("durationMs", millis(time.Since(start))),
 				slog.String("remote", r.RemoteAddr),
-			)
+			}
+			if info.caller != "" {
+				attrs = append(attrs, slog.String("caller", info.caller))
+			}
+			s.logger.LogAttrs(r.Context(), level, "HTTP 请求", attrs...)
 		}
 	})
-}
-
-// millis 把耗时换算成毫秒，保留到微秒。输出成毫秒是因为 slog 的 JSON 输出会把
-// time.Duration 写成纳秒整数，不好读。
-func millis(d time.Duration) float64 {
-	return float64(d.Microseconds()) / 1000
 }
 
 // withRecovery 把处理请求时的 panic 转成 500 响应并记下堆栈，避免整个进程退出。
@@ -97,10 +124,7 @@ func (s *Server) withRecovery(next http.Handler) http.Handler {
 	})
 }
 
-type requestIDKey struct{}
-
-// requestID 取这次请求的 ID（访问日志里用的那个，也写在 X-Request-Id 响应头里）。
-func requestID(ctx context.Context) string {
-	id, _ := ctx.Value(requestIDKey{}).(string)
-	return id
+// millis 把耗时换算成毫秒，保留到微秒。
+func millis(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
 }

@@ -25,6 +25,8 @@ type systemInfo struct {
 	// Addr 是实际的监听地址，配置为 ":8787" 时原样返回。
 	Addr     string `json:"addr"`
 	LogLevel string `json:"logLevel"`
+	// APIKeys 是配置了的调用密钥个数；0 表示对话接口没有鉴权。
+	APIKeys int `json:"apiKeys"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -42,5 +44,6 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, _ *http.Request) {
 		UptimeSeconds: int64(time.Since(s.startedAt).Seconds()),
 		Addr:          s.config.Server.Addr,
 		LogLevel:      s.config.Log.Level,
+		APIKeys:       s.keys.Count(),
 	})
 }

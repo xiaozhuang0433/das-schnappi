@@ -29,9 +29,14 @@ func main() {
 }
 
 func run(args []string) error {
-	// 子命令：生成密码哈希
-	if len(args) > 0 && args[0] == "passwd" {
-		return runPasswd(args[1:])
+	// 子命令
+	if len(args) > 0 {
+		switch args[0] {
+		case "passwd":
+			return runPasswd(args[1:])
+		case "apikey":
+			return runAPIKey(args[1:])
+		}
 	}
 
 	flags := flag.NewFlagSet("schnappi", flag.ContinueOnError)
@@ -44,6 +49,7 @@ func run(args []string) error {
 用法：
   schnappi [参数]     启动服务
   schnappi passwd     生成控制台账号的密码哈希（写进配置的 auth.users）
+  schnappi apikey     生成调用方的密钥（哈希写进配置的 apiKeys）
   schnappi -version   输出版本号
 
 启动服务的参数：`)
@@ -91,7 +97,17 @@ func run(args []string) error {
 	} else {
 		logger.Warn("没有配置登录账号（auth.users），控制台和管理接口没有鉴权，不要把它暴露到不可信的网络")
 	}
-	logger.Warn("对话接口（/v1/…）目前没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型")
+
+	// 调用密钥：配置了至少一个才启用校验
+	keys, err := auth.NewKeys(cfg.APIKeys)
+	if err != nil {
+		return err
+	}
+	if keys.Enabled() {
+		logger.Info("对话接口已启用密钥校验", "keys", keys.Count())
+	} else {
+		logger.Warn("没有配置调用密钥（apiKeys），对话接口（/v1/…）没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型")
+	}
 
 	webFS, err := web.Dist()
 	if err != nil {
@@ -109,6 +125,7 @@ func run(args []string) error {
 		Version:   version,
 		Upstreams: upstreams,
 		Auth:      accounts,
+		Keys:      keys,
 	}).Run(ctx)
 }
 

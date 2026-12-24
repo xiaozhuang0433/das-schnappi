@@ -1,5 +1,5 @@
-// Package server 是网关的 HTTP 服务。目前提供管理接口、登录和控制台页面，
-// 请求转发与消息体转换等网关能力随后续功能加入。
+// Package server 是网关的 HTTP 服务：控制台的页面、管理接口和登录，
+// 以及给调用方用的 OpenAI 兼容接口（/v1/…）。
 package server
 
 import (
@@ -22,7 +22,7 @@ const shutdownTimeout = 10 * time.Second
 
 // Options 是创建服务所需的依赖。
 type Options struct {
-	// Config 是网关配置，目前只用其中的监听地址。
+	// Config 是网关配置：监听地址用于启动服务，监听地址和日志级别展示在系统信息里。
 	Config config.Config
 	// Logger 用于访问日志与运行日志，为 nil 时使用 slog.Default()。
 	Logger *slog.Logger
@@ -36,6 +36,8 @@ type Options struct {
 	Auth *auth.Manager
 	// Gateway 负责把对话请求转发给上游；为 nil 时按 Upstreams 自动建立。
 	Gateway *gateway.Service
+	// Keys 是调用方的密钥；为 nil 或没有密钥时不启用校验，对话接口不需要密钥就能调用。
+	Keys *auth.Keys
 }
 
 // Server 是一个可运行的 HTTP 服务实例。
@@ -48,6 +50,7 @@ type Server struct {
 	upstreams *upstream.Manager
 	auth      *auth.Manager
 	gateway   *gateway.Service
+	keys      *auth.Keys
 }
 
 // New 创建服务实例；路由与中间件在这里装配。
@@ -70,6 +73,7 @@ func New(opts Options) *Server {
 		upstreams: upstreams,
 		auth:      opts.Auth,
 		gateway:   opts.Gateway,
+		keys:      opts.Keys,
 	}
 	if s.gateway == nil {
 		s.gateway = gateway.New(upstreams)
@@ -97,8 +101,8 @@ func New(opts Options) *Server {
 	// 注册之后比这条更具体，自然优先
 	mux.Handle("/", spaHandler(opts.Web))
 
-	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话 → 路由
-	s.handler = s.withLogging(s.withRecovery(withSameOrigin(s.withLogin(mux))))
+	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话（管理接口）→ 校验调用密钥（对话接口）→ 路由
+	s.handler = s.withLogging(s.withRecovery(withSameOrigin(s.withLogin(s.withAPIKey(mux)))))
 	return s
 }
 
