@@ -14,6 +14,7 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/server"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 	"github.com/xiaozhuang0433/das-schnappi/web"
 )
@@ -109,6 +110,20 @@ func run(args []string) error {
 		logger.Warn("没有配置调用密钥（apiKeys），对话接口（/v1/…）没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型")
 	}
 
+	// 结构转换的规则：内置规则加上配置里的覆盖
+	transformer, err := transform.New(cfg.Transform)
+	if err != nil {
+		return err
+	}
+	rules := transformer.Rules()
+	var disabled []string
+	for _, rule := range rules {
+		if !rule.Enabled {
+			disabled = append(disabled, rule.ID)
+		}
+	}
+	logger.Info("已加载转换规则", "rules", len(rules), "families", len(transform.Families()), "disabled", disabled)
+
 	webFS, err := web.Dist()
 	if err != nil {
 		return fmt.Errorf("读取控制台页面: %w", err)
@@ -126,6 +141,7 @@ func run(args []string) error {
 		Upstreams: upstreams,
 		Auth:      accounts,
 		Keys:      keys,
+		Transform: transformer,
 	}).Run(ctx)
 }
 

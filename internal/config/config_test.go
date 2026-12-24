@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
@@ -155,6 +156,47 @@ func TestLoad_RejectsUnknownAPIKeyField(t *testing.T) {
 	_, _, err := Load(writeConfig(t, "apiKeys:\n  - name: laptop\n    key: sk-0123456789\n"))
 	if err == nil || !strings.Contains(err.Error(), "field key not found") {
 		t.Fatalf("密钥里写错的字段名应报错，实际: %v", err)
+	}
+}
+
+func TestLoad_Transform(t *testing.T) {
+	path := writeConfig(t, `
+transform:
+  families:
+    qwen:
+      - my-qwen-ft*
+  rules:
+    merge-same-role:
+      models: [acme-chat*]
+      except:
+        - acme-chat-v1
+    system-first:
+      disabled: true
+`)
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	want := transform.Config{
+		Families: map[string][]string{"qwen": {"my-qwen-ft*"}},
+		Rules: map[string]transform.RuleConfig{
+			"merge-same-role": {Models: []string{"acme-chat*"}, Except: []string{"acme-chat-v1"}},
+			"system-first":    {Disabled: true},
+		},
+	}
+	if !reflect.DeepEqual(cfg.Transform, want) {
+		t.Errorf("Transform = %+v，期望 %+v", cfg.Transform, want)
+	}
+	// 不写这一段时是空的覆盖，转换器按内置规则工作
+	if _, err := transform.New(Default().Transform); err != nil {
+		t.Errorf("默认配置应能建立转换器，实际报错: %v", err)
+	}
+}
+
+func TestLoad_RejectsUnknownTransformField(t *testing.T) {
+	_, _, err := Load(writeConfig(t, "transform:\n  rules:\n    system-first:\n      enable: true\n"))
+	if err == nil || !strings.Contains(err.Error(), "field enable not found") {
+		t.Fatalf("规则里写错的字段名应报错，实际: %v", err)
 	}
 }
 

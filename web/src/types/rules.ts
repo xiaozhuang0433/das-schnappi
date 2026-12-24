@@ -1,0 +1,83 @@
+/** 一条结构转换规则（GET /api/v1/rules） */
+export interface TransformRule {
+  /** 规则标识，配置里用它引用这条规则 */
+  id: string;
+  /** 给人看的简称 */
+  title: string;
+  /** 规则做什么 */
+  description: string;
+  /** 为什么需要它：哪些模型会出什么问题 */
+  why: string;
+  /** 只对这些模型家族生效；空数组表示对全部模型生效 */
+  families: string[];
+  /** false 表示配置里关闭了这条规则 */
+  enabled: boolean;
+  /** 配置里写了这条规则 */
+  configured: boolean;
+  /** 配置里追加的模型：规则原本的范围之外，这些模型也应用这条规则 */
+  models: string[];
+  /** 配置里排除的模型 */
+  except: string[];
+  /** 启动以来这条规则实际改动过的请求数（不含「试一试」） */
+  hits: number;
+}
+
+/** 一个模型家族：对话模板的要求相同的一类模型 */
+export interface ModelFamily {
+  id: string;
+  title: string;
+  /** 几个能被认出来的模型名 */
+  examples: string[];
+  /** 依据：对照了哪些模型的对话模板 */
+  source: string;
+  /** 这些对话模板对消息结构的要求 */
+  note: string;
+  /** 配置里归到这个家族名下的模型 */
+  custom: string[];
+  /** 这个家族的模型会应用的规则，按应用的先后排列 */
+  rules: string[];
+}
+
+/** GET /api/v1/rules 的响应 */
+export interface TransformRules {
+  rules: TransformRule[];
+  families: ModelFamily[];
+}
+
+/** 一条规则做的一处改动 */
+export interface TransformChange {
+  /** 规则标识 */
+  rule: string;
+  /** 人能看懂的说明 */
+  detail: string;
+}
+
+/** POST /api/v1/rules/preview 的响应：一个请求发出去之前会被怎么转换 */
+export interface TransformPreview {
+  /** 转换时依据的模型名 */
+  model: string;
+  /** 模型被认成的家族；认不出时是空串 */
+  family: string;
+  /** 这个请求会交给哪个上游；选不出上游时没有这个字段 */
+  upstream?: string;
+  /** 结构转换前、后的角色序列，如 "user, system, user" */
+  before: string;
+  after: string;
+  /** 转换之后的消息 */
+  messages: { role: string; content: string }[];
+  changes: TransformChange[];
+}
+
+/** 一条转换记录（只记结构，不记消息内容） */
+export interface TransformRecord {
+  /** ISO 8601 格式 */
+  time: string;
+  /** 和访问日志、X-Request-Id 响应头里的是同一个请求 ID */
+  requestId: string;
+  model: string;
+  family: string;
+  upstream: string;
+  before: string;
+  after: string;
+  changes: TransformChange[];
+}

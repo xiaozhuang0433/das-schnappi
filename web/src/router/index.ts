@@ -4,6 +4,7 @@ import LoginPage from '@/pages/LoginPage.vue';
 import ModulePlaceholderPage from '@/pages/ModulePlaceholderPage.vue';
 import NotFoundPage from '@/pages/NotFoundPage.vue';
 import OverviewPage from '@/pages/OverviewPage.vue';
+import RulesPage from '@/pages/RulesPage.vue';
 import UpstreamsPage from '@/pages/UpstreamsPage.vue';
 import { ensureSession } from '@/composables/useSession';
 import { TOP_NAV } from '@/utils/nav';
@@ -54,6 +55,12 @@ export const router = createRouter({
           name: 'upstreams',
           component: UpstreamsPage,
           meta: { nav: 'upstreams', title: '上游' },
+        },
+        {
+          path: 'rules',
+          name: 'rules',
+          component: RulesPage,
+          meta: { nav: 'rules', title: '转换规则' },
         },
         ...placeholderRoutes,
         {

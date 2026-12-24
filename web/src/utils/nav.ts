@@ -41,7 +41,6 @@ export const TOP_NAV: NavItem[] = [
     label: '转换规则',
     to: '/rules',
     icon: 'rules',
-    pending: true,
-    description: '查看和管理消息体结构转换规则：内置规则、覆盖配置，以及每次请求命中了哪些规则。',
+    description: '查看消息体结构转换规则：对哪些模型生效、每次请求命中了哪些规则，还能拿一个请求试一试。',
   },
 ];

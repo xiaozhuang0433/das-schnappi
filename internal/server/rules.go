@@ -1,0 +1,190 @@
+package server
+
+import (
+	"errors"
+	"io"
+	"net/http"
+	"time"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
+)
+
+// 结构转换相关的管理接口。都在 /api/v1 下，需要登录。
+const (
+	// rulesPath 是 GET /api/v1/rules：规则库与模型家族。
+	rulesPath = "/api/v1/rules"
+	// rulesPreviewPath 是 POST /api/v1/rules/preview：拿一个对话请求试一次转换，不调用上游。
+	rulesPreviewPath = "/api/v1/rules/preview"
+	// rulesRecordsPath 是 GET /api/v1/rules/records：最近的转换记录。
+	rulesRecordsPath = "/api/v1/rules/records"
+	// maxRulesPreviewBody 是「试一试」请求体的上限：里面只有几条消息，用不了多大。
+	maxRulesPreviewBody = 1 << 20
+)
+
+// ruleInfo 是规则库里的一条规则。
+type ruleInfo struct {
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	Description string `json:"description"`
+	Why         string `json:"why"`
+	// Families 限定规则生效的模型家族；空数组表示对全部模型生效。
+	Families []string `json:"families"`
+	Enabled  bool     `json:"enabled"`
+	// Configured 表示配置里写了这条规则。
+	Configured bool     `json:"configured"`
+	Models     []string `json:"models"`
+	Except     []string `json:"except"`
+	// Hits 是启动以来这条规则实际改动过的请求数。
+	Hits int64 `json:"hits"`
+}
+
+// familyInfo 是规则库里的一个模型家族。
+type familyInfo struct {
+	ID       string   `json:"id"`
+	Title    string   `json:"title"`
+	Examples []string `json:"examples"`
+	// Source 说明依据是什么：对照了哪些模型的对话模板。
+	Source string `json:"source"`
+	// Note 是这些对话模板对消息结构的要求。
+	Note string `json:"note"`
+	// Custom 是配置里归到这个家族名下的模型。
+	Custom []string `json:"custom"`
+	// Rules 是这个家族的模型会应用的规则，按应用的先后排列。
+	Rules []string `json:"rules"`
+}
+
+type rulesBody struct {
+	Rules    []ruleInfo   `json:"rules"`
+	Families []familyInfo `json:"families"`
+}
+
+// handleRules 是 GET /api/v1/rules：有哪些规则、各自对哪些模型生效、现在的状态，以及模型家族的说明。
+func (s *Server) handleRules(w http.ResponseWriter, _ *http.Request) {
+	body := rulesBody{
+		Rules:    make([]ruleInfo, 0),
+		Families: make([]familyInfo, 0),
+	}
+	for _, r := range s.gateway.Rules() {
+		body.Rules = append(body.Rules, ruleInfo{
+			ID: r.ID, Title: r.Title, Description: r.Description, Why: r.Why,
+			Families: orEmpty(r.Families), Enabled: r.Enabled, Configured: r.Configured,
+			Models: orEmpty(r.Models), Except: orEmpty(r.Except), Hits: r.Hits,
+		})
+	}
+	for _, f := range s.gateway.Families() {
+		body.Families = append(body.Families, familyInfo{
+			ID: f.ID, Title: f.Title, Examples: orEmpty(f.Examples), Source: f.Source, Note: f.Note,
+			Custom: orEmpty(f.Custom), Rules: orEmpty(f.Rules),
+		})
+	}
+	writeJSON(w, http.StatusOK, body)
+}
+
+type transformChange struct {
+	Rule   string `json:"rule"`
+	Detail string `json:"detail"`
+}
+
+// previewMessage 是转换之后的一条消息。
+type previewMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+// rulesPreview 是 POST /api/v1/rules/preview 的响应。
+type rulesPreview struct {
+	// Model 是转换时依据的模型名：选得出上游时，是上游那边的模型名。
+	Model string `json:"model"`
+	// Family 是模型被认成的家族，认不出时为空。
+	Family string `json:"family"`
+	// Upstream 是这个请求会交给哪个上游；选不出上游时没有这个字段。
+	Upstream string `json:"upstream,omitempty"`
+	// Before 与 After 是结构转换前、后的角色序列。
+	Before   string            `json:"before"`
+	After    string            `json:"after"`
+	Messages []previewMessage  `json:"messages"`
+	Changes  []transformChange `json:"changes"`
+}
+
+// handleRulesPreview 是 POST /api/v1/rules/preview：按 /v1/chat/completions 的请求体做一次结构转换，
+// 返回转换之后的消息和改动说明。不调用上游，选不出上游也能试。
+func (s *Server) handleRulesPreview(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRulesPreviewBody))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeJSON(w, http.StatusRequestEntityTooLarge, errorBody{Message: "请求体太大"})
+		} else {
+			writeJSON(w, http.StatusBadRequest, errorBody{Message: "读取请求体失败"})
+		}
+		return
+	}
+	req, err := openai.DecodeChatRequest(body)
+	if err != nil {
+		// 这里是管理接口，错误按管理接口的格式回；说明本身（哪个参数有什么问题）原样带上
+		var e *llm.Error
+		if errors.As(err, &e) {
+			writeJSON(w, e.Status, errorBody{Message: e.Message})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, errorBody{Message: "请求体不是合法的对话请求"})
+		return
+	}
+
+	got := s.gateway.Preview(r.Context(), req)
+	messages := make([]previewMessage, 0, len(got.Messages))
+	for _, m := range got.Messages {
+		messages = append(messages, previewMessage{Role: string(m.Role), Content: m.Content})
+	}
+	writeJSON(w, http.StatusOK, rulesPreview{
+		Model: got.Model, Family: got.Family, Upstream: got.Upstream,
+		Before: got.Before, After: got.After, Messages: messages, Changes: toChanges(got.Changes),
+	})
+}
+
+// rulesRecord 是一条转换记录。
+type rulesRecord struct {
+	Time time.Time `json:"time"`
+	// RequestID 和访问日志、X-Request-Id 响应头里的是同一个请求 ID。
+	RequestID string            `json:"requestId"`
+	Model     string            `json:"model"`
+	Family    string            `json:"family"`
+	Upstream  string            `json:"upstream"`
+	Before    string            `json:"before"`
+	After     string            `json:"after"`
+	Changes   []transformChange `json:"changes"`
+}
+
+// handleRulesRecords 是 GET /api/v1/rules/records：最近的转换记录，最新的在前。
+// 只记结构（角色序列和改动说明），不记消息内容；存在内存里，网关重启后清空。
+func (s *Server) handleRulesRecords(w http.ResponseWriter, _ *http.Request) {
+	source := s.gateway.Records()
+	records := make([]rulesRecord, 0, len(source))
+	for _, rec := range source {
+		records = append(records, rulesRecord{
+			Time: rec.Time, RequestID: rec.RequestID, Model: rec.Model, Family: rec.Family, Upstream: rec.Upstream,
+			Before: rec.Before, After: rec.After, Changes: toChanges(rec.Changes),
+		})
+	}
+	writeJSON(w, http.StatusOK, struct {
+		Records []rulesRecord `json:"records"`
+	}{Records: records})
+}
+
+func toChanges(changes []transform.Change) []transformChange {
+	out := make([]transformChange, 0, len(changes))
+	for _, c := range changes {
+		out = append(out, transformChange{Rule: c.Rule, Detail: c.Detail})
+	}
+	return out
+}
+
+// orEmpty 让空列表在 JSON 里是 [] 而不是 null，前端用起来省事。
+func orEmpty(list []string) []string {
+	if list == nil {
+		return []string{}
+	}
+	return list
+}

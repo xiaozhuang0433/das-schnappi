@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 	"go.yaml.in/yaml/v3"
 )
@@ -30,8 +31,8 @@ const (
 	FormatJSON = "json"
 )
 
-// Config 是网关的全部配置。目前有服务、日志、上游、登录、调用密钥五块，
-// 路由、转换规则等随后续功能逐项加入。
+// Config 是网关的全部配置。目前有服务、日志、上游、登录、调用密钥、转换规则六块，
+// 路由等随后续功能逐项加入。
 type Config struct {
 	Server ServerConfig `yaml:"server"`
 	Log    LogConfig    `yaml:"log"`
@@ -41,6 +42,8 @@ type Config struct {
 	Auth auth.Config `yaml:"auth"`
 	// APIKeys 是调用方访问对话接口用的密钥；取值是否合法由 auth.NewKeys 校验。
 	APIKeys []auth.APIKey `yaml:"apiKeys"`
+	// Transform 是结构转换规则的配置；引用了不存在的规则或家族时，由 transform.New 报错。
+	Transform transform.Config `yaml:"transform"`
 }
 
 // ServerConfig 是 HTTP 服务自身的配置。

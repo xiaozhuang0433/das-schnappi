@@ -14,6 +14,7 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/gateway"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
@@ -36,6 +37,8 @@ type Options struct {
 	Auth *auth.Manager
 	// Gateway 负责把对话请求转发给上游；为 nil 时按 Upstreams 自动建立。
 	Gateway *gateway.Service
+	// Transform 是结构转换用的规则；为 nil 时只用内置规则、不带配置里的覆盖。Gateway 不为 nil 时以它自带的为准。
+	Transform *transform.Transformer
 	// Keys 是调用方的密钥；为 nil 或没有密钥时不启用校验，对话接口不需要密钥就能调用。
 	Keys *auth.Keys
 }
@@ -76,7 +79,7 @@ func New(opts Options) *Server {
 		keys:      opts.Keys,
 	}
 	if s.gateway == nil {
-		s.gateway = gateway.New(upstreams)
+		s.gateway = gateway.New(upstreams, opts.Transform)
 	}
 
 	mux := http.NewServeMux()
@@ -94,6 +97,10 @@ func New(opts Options) *Server {
 	mux.HandleFunc("GET "+upstreamsPath, s.handleUpstreamList)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/status", s.handleUpstreamStatus)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/models", s.handleUpstreamModels)
+	// 结构转换：规则库、试一试、最近的转换记录
+	mux.HandleFunc("GET "+rulesPath, s.handleRules)
+	mux.HandleFunc("POST "+rulesPreviewPath, s.handleRulesPreview)
+	mux.HandleFunc("GET "+rulesRecordsPath, s.handleRulesRecords)
 	// 管理接口没有命中的路径统一回 JSON 404，不落到控制台页面的兜底。
 	// 这一条和下面的 "/" 都不限定方法：ServeMux 不允许「限定方法但路径更宽」与「路径更窄但不限方法」的两条规则并存
 	mux.HandleFunc("/api/", handleAPINotFound)

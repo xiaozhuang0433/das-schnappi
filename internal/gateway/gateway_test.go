@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
@@ -51,7 +53,7 @@ func newService(t *testing.T, us ...upstream.Upstream) (*Service, *modelIndex) {
 	if err != nil {
 		t.Fatalf("上游配置: %v", err)
 	}
-	s := New(m)
+	s := New(m, nil)
 	// 测试里把缓存时间固定住，需要过期时再手动拨时钟
 	s.models.ttl = time.Minute
 	s.models.now = time.Now
@@ -72,7 +74,7 @@ func wantError(t *testing.T, err error, status int, code string) {
 func TestPrepare_NoUpstream(t *testing.T) {
 	s, _ := newService(t)
 
-	_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "m"})
+	_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "m"}, "")
 
 	wantError(t, err, http.StatusServiceUnavailable, "no_upstream")
 }
@@ -88,7 +90,7 @@ func TestPrepare_SingleUpstream(t *testing.T) {
 		},
 	}
 
-	call, err := s.Prepare(context.Background(), req)
+	call, err := s.Prepare(context.Background(), req, "")
 
 	if err != nil {
 		t.Fatalf("Prepare() 报错: %v", err)
@@ -125,7 +127,7 @@ func TestPrepare_PicksUpstreamByModel(t *testing.T) {
 		{"shared", "a"},
 	}
 	for _, tt := range tests {
-		call, err := s.Prepare(ctx, &llm.ChatRequest{Model: tt.model, Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+		call, err := s.Prepare(ctx, &llm.ChatRequest{Model: tt.model, Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}}, "")
 		if err != nil {
 			t.Fatalf("模型 %s: %v", tt.model, err)
 		}
@@ -139,7 +141,7 @@ func TestPrepare_PicksUpstreamByModel(t *testing.T) {
 		t.Errorf("模型列表应各查 1 次，实际 a=%d b=%d", a.calls.Load(), b.calls.Load())
 	}
 
-	_, err := s.Prepare(ctx, &llm.ChatRequest{Model: "ghost"})
+	_, err := s.Prepare(ctx, &llm.ChatRequest{Model: "ghost"}, "")
 	wantError(t, err, http.StatusNotFound, "model_not_found")
 	var e *llm.Error
 	if errors.As(err, &e) && (e.Param != "model" || !strings.Contains(e.Message, "ghost")) {
@@ -155,7 +157,7 @@ func TestPrepare_UpstreamsUnreachable(t *testing.T) {
 	t.Run("全部问不到", func(t *testing.T) {
 		s, _ := newService(t, dead, upstream.Upstream{ID: "dead-too", Type: upstream.TypeOllama, BaseURL: closed.URL})
 
-		_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "m"})
+		_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "m"}, "")
 
 		// 应该说清楚是上游连不上，而不是说模型不存在
 		wantError(t, err, http.StatusBadGateway, "upstream_unreachable")
@@ -164,7 +166,7 @@ func TestPrepare_UpstreamsUnreachable(t *testing.T) {
 	t.Run("一部分问不到，其余上游里没有这个模型", func(t *testing.T) {
 		s, _ := newService(t, dead, newTagsServer(t, "b-model").upstream("b"))
 
-		_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "ghost"})
+		_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "ghost"}, "")
 
 		wantError(t, err, http.StatusNotFound, "model_not_found")
 	})
@@ -291,4 +293,149 @@ func (f *fakeChatProvider) Chat(_ context.Context, _ upstream.Upstream, _ *llm.C
 		return f.err
 	}
 	return emit(llm.StreamEvent{Delta: "片段"})
+}
+
+// Prepare 记下一条转换记录：发给了谁、认成了哪个家族、转换前后的角色序列、命中了哪些规则。不记消息内容。
+func TestPrepare_RecordsTransform(t *testing.T) {
+	a := newTagsServer(t, "gemma3:4b")
+	s, _ := newService(t, a.upstream("a"))
+	req := &llm.ChatRequest{Model: "gemma3:4b", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "这是不该出现在记录里的内容"},
+		{Role: llm.RoleSystem, Content: "指令"},
+		{Role: llm.RoleUser, Content: "继续"},
+	}}
+
+	call, err := s.Prepare(context.Background(), req, "REQ-1")
+
+	if err != nil {
+		t.Fatalf("Prepare() 报错: %v", err)
+	}
+	if call.Family != "gemma" || call.Before != "user, system, user" || call.After != "system, user" {
+		t.Errorf("调用上应带上家族和转换前后的角色序列，实际 family=%q before=%q after=%q", call.Family, call.Before, call.After)
+	}
+
+	records := s.Records()
+	if len(records) != 1 {
+		t.Fatalf("应记下 1 条转换记录，实际 %d", len(records))
+	}
+	rec := records[0]
+	if rec.RequestID != "REQ-1" || rec.Model != "gemma3:4b" || rec.Family != "gemma" || rec.Upstream != "a" ||
+		rec.Before != "user, system, user" || rec.After != "system, user" || rec.Time.IsZero() {
+		t.Errorf("转换记录不符合预期: %+v", rec)
+	}
+	// gemma 家族的两条规则都改到了请求：system 置顶之后，剩下的两条 user 合并成一条
+	var ids []string
+	for _, c := range rec.Changes {
+		ids = append(ids, c.Rule)
+		if c.Detail == "" {
+			t.Errorf("改动记录缺少说明: %+v", c)
+		}
+	}
+	if !reflect.DeepEqual(ids, []string{"system-first", "merge-same-role"}) {
+		t.Errorf("转换记录里的改动不符合预期: %+v", rec.Changes)
+	}
+	for _, c := range rec.Changes {
+		if strings.Contains(c.Detail, "不该出现") {
+			t.Errorf("转换记录里不应出现消息内容: %q", c.Detail)
+		}
+	}
+
+	// 没有改动的请求也留一条记录：能看出请求原样发了出去
+	if _, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "gemma3:4b", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "REQ-2"); err != nil {
+		t.Fatalf("Prepare() 报错: %v", err)
+	}
+	records = s.Records()
+	if len(records) != 2 || records[0].RequestID != "REQ-2" || len(records[0].Changes) != 0 || records[1].RequestID != "REQ-1" {
+		t.Errorf("记录应是最新的在前，实际 %+v", records)
+	}
+}
+
+// 模型被认成哪个家族，决定只对这个家族生效的规则用不用得上。
+func TestPrepare_FamilyScopedRule(t *testing.T) {
+	s, _ := newService(t, newTagsServer(t).upstream("a"))
+	messages := func() []llm.Message {
+		return []llm.Message{{Role: llm.RoleUser, Content: "一"}, {Role: llm.RoleUser, Content: "二"}}
+	}
+
+	// Gemma 的模板要求角色交替：连续的 user 消息合并
+	req := &llm.ChatRequest{Model: "gemma3:4b", Messages: messages()}
+	call, err := s.Prepare(context.Background(), req, "")
+	if err != nil {
+		t.Fatalf("Prepare() 报错: %v", err)
+	}
+	if call.Family != "gemma" || len(req.Messages) != 1 || req.Messages[0].Content != "一\n\n二" || len(call.Changes) != 1 || call.Changes[0].Rule != "merge-same-role" {
+		t.Errorf("gemma 家族的模型应合并连续的同角色消息，实际 family=%q 消息 %+v 改动 %+v", call.Family, req.Messages, call.Changes)
+	}
+
+	// Qwen 的模板接受连续的同角色消息：不动
+	req = &llm.ChatRequest{Model: "qwen2.5:7b", Messages: messages()}
+	call, err = s.Prepare(context.Background(), req, "")
+	if err != nil {
+		t.Fatalf("Prepare() 报错: %v", err)
+	}
+	if call.Family != "qwen" || len(req.Messages) != 2 || len(call.Changes) != 0 {
+		t.Errorf("qwen 家族的模型不应合并连续的同角色消息，实际 family=%q 消息 %+v 改动 %+v", call.Family, req.Messages, call.Changes)
+	}
+}
+
+func TestPreview(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("选得出上游", func(t *testing.T) {
+		s, _ := newService(t, newTagsServer(t).upstream("a"))
+
+		got := s.Preview(ctx, &llm.ChatRequest{Model: "gemma3:4b", Messages: []llm.Message{{Role: llm.RoleUser, Content: "一"}, {Role: llm.RoleUser, Content: "二"}}})
+
+		if got.Model != "gemma3:4b" || got.Family != "gemma" || got.Upstream != "a" || got.Before != "user, user" || got.After != "user" {
+			t.Errorf("试一试的结果不符合预期: %+v", got)
+		}
+		if len(got.Messages) != 1 || got.Messages[0].Content != "一\n\n二" || len(got.Changes) != 1 || got.Changes[0].Rule != "merge-same-role" {
+			t.Errorf("应带上转换之后的消息和改动: %+v %+v", got.Messages, got.Changes)
+		}
+	})
+
+	t.Run("没有配置上游也能试", func(t *testing.T) {
+		s, _ := newService(t)
+
+		got := s.Preview(ctx, &llm.ChatRequest{Model: "qwen2.5:7b", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}, {Role: llm.RoleSystem, Content: "指令"}, {Role: llm.RoleUser, Content: "继续"}}})
+
+		if got.Upstream != "" || got.Model != "qwen2.5:7b" || got.Family != "qwen" || got.After != "system, user, user" || len(got.Changes) != 1 {
+			t.Errorf("没有上游时应按调用方给的模型名照常转换，实际 %+v", got)
+		}
+	})
+
+	t.Run("不留记录、不计命中", func(t *testing.T) {
+		s, _ := newService(t, newTagsServer(t).upstream("a"))
+		hits := func() (total int64) {
+			for _, r := range s.transform.Rules() {
+				total += r.Hits
+			}
+			return total
+		}
+
+		s.Preview(ctx, &llm.ChatRequest{Model: "qwen2.5:7b", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}, {Role: llm.RoleSystem, Content: "指令"}}})
+
+		if len(s.Records()) != 0 || hits() != 0 {
+			t.Errorf("试一试不应留下转换记录或计入命中次数，实际记录 %d 条，命中 %d 次", len(s.Records()), hits())
+		}
+	})
+}
+
+// Rules 与 Families 是给管理接口用的：原样给出全部内置规则和模型家族的说明与状态。
+func TestRulesAndFamilies(t *testing.T) {
+	s, _ := newService(t)
+
+	if rules := s.Rules(); len(rules) != len(transform.BuiltinRules()) {
+		t.Errorf("应返回全部内置规则，实际 %d 条", len(rules))
+	}
+
+	families := s.Families()
+	if len(families) != len(transform.Families()) {
+		t.Errorf("应返回全部内置的模型家族，实际 %d 个", len(families))
+	}
+	for _, f := range families {
+		if f.ID == "gemma" && !reflect.DeepEqual(f.Rules, []string{"developer-to-system", "system-first", "merge-same-role"}) {
+			t.Errorf("gemma 家族会用上的规则 = %v", f.Rules)
+		}
+	}
 }

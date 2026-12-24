@@ -15,15 +15,29 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
+// transformRecordCapacity 是最多保留多少条转换记录。记录存在内存里，网关重启后清空。
+const transformRecordCapacity = 200
+
 // Service 负责把请求转发给上游。
 type Service struct {
 	upstreams *upstream.Manager
 	models    *modelIndex
+	transform *transform.Transformer
+	records   *transform.Records
 }
 
-// New 建立转发服务。modelCacheTTL 小于等于 0 时用默认值。
-func New(upstreams *upstream.Manager) *Service {
-	return &Service{upstreams: upstreams, models: newModelIndex(upstreams, modelCacheTTL)}
+// New 建立转发服务。transformer 为 nil 时只用内置规则、不带配置里的覆盖。
+func New(upstreams *upstream.Manager, transformer *transform.Transformer) *Service {
+	if transformer == nil {
+		// 空的配置不会出错
+		transformer, _ = transform.New(transform.Config{})
+	}
+	return &Service{
+		upstreams: upstreams,
+		models:    newModelIndex(upstreams, modelCacheTTL),
+		transform: transformer,
+		records:   transform.NewRecords(transformRecordCapacity),
+	}
 }
 
 // Target 是一次请求最终去的地方。
@@ -36,15 +50,20 @@ type Target struct {
 // Call 是一次准备好的调用：上游已经选定，请求也已经转换过，随时可以发出去。
 type Call struct {
 	Target Target
+	// Family 是模型被认成的家族，认不出时为空。
+	Family string
+	// Before 与 After 是结构转换前、后的角色序列，如 "user, system, user"。
+	Before string
+	After  string
 	// Changes 是转换规则对这次请求做的改动，用于转换记录。
 	Changes []transform.Change
 
 	provider upstream.ChatProvider
 }
 
-// Prepare 按请求里的模型名选出上游，并对请求做结构转换（会就地修改 req）。
-// 选不出上游时返回 *llm.Error。
-func (s *Service) Prepare(ctx context.Context, req *llm.ChatRequest) (*Call, error) {
+// Prepare 按请求里的模型名选出上游，对请求做结构转换（会就地修改 req），并记一条转换记录。
+// trace 是这次请求的追踪标识，写进转换记录，用来和访问日志对照。选不出上游时返回 *llm.Error。
+func (s *Service) Prepare(ctx context.Context, req *llm.ChatRequest, trace string) (*Call, error) {
 	target, err := s.resolve(ctx, req.Model)
 	if err != nil {
 		return nil, err
@@ -55,8 +74,62 @@ func (s *Service) Prepare(ctx context.Context, req *llm.ChatRequest) (*Call, err
 			fmt.Sprintf("上游 %s 的类型 %s 不支持对话", target.Upstream.ID, target.Upstream.Type))
 	}
 	req.Model = target.Model
-	changes := transform.Apply(transform.Context{ProviderType: target.Upstream.Type, Model: target.Model}, req)
-	return &Call{Target: target, Changes: changes, provider: provider}, nil
+	call := s.convert(target.Model, target.Upstream.Type, req, false)
+	call.Target, call.provider = target, provider
+	s.records.Add(transform.Record{
+		RequestID: trace, Model: target.Model, Family: call.Family, Upstream: target.Upstream.ID,
+		Before: call.Before, After: call.After, Changes: call.Changes,
+	})
+	return call, nil
+}
+
+// convert 对请求做结构转换，记下转换前后的角色序列和改动。inspect 为 true 时不计规则的命中次数。
+func (s *Service) convert(model, providerType string, req *llm.ChatRequest, inspect bool) *Call {
+	call := &Call{Family: s.transform.Family(model), Before: transform.Roles(req.Messages)}
+	ctx := transform.Context{ProviderType: providerType, Model: model, Family: call.Family}
+	if inspect {
+		call.Changes = s.transform.Inspect(ctx, req)
+	} else {
+		call.Changes = s.transform.Apply(ctx, req)
+	}
+	call.After = transform.Roles(req.Messages)
+	return call
+}
+
+// Preview 是「试一试」的结果：一个请求发出去之前会被怎么转换。
+type Preview struct {
+	// Model 是转换时依据的模型名：选得出上游时，是上游那边的模型名。
+	Model string
+	// Family 是模型被认成的家族，认不出时为空。
+	Family string
+	// Upstream 是这个请求会交给哪个上游；选不出上游时为空。
+	Upstream string
+	// Before 与 After 是结构转换前、后的角色序列。
+	Before string
+	After  string
+	// Messages 是转换之后的消息。
+	Messages []llm.Message
+	Changes  []transform.Change
+}
+
+// Preview 对请求做结构转换，但不发给上游、不记转换记录、不计命中次数，供控制台「试一试」。
+// 选不出上游也不算错：按调用方给的模型名照常转换，只是没有上游信息。会就地修改 req。
+func (s *Service) Preview(ctx context.Context, req *llm.ChatRequest) Preview {
+	model, providerType, target := req.Model, "", ""
+	if t, err := s.resolve(ctx, req.Model); err == nil {
+		model, providerType, target = t.Model, t.Upstream.Type, t.Upstream.ID
+	}
+	req.Model = model
+	call := s.convert(model, providerType, req, true)
+	return Preview{
+		Model: model, Family: call.Family, Upstream: target,
+		Before: call.Before, After: call.After, Messages: req.Messages, Changes: call.Changes,
+	}
+}
+
+// Records 返回最近的转换记录，最新的在前。只记结构，不记消息内容。
+func (s *Service) Records() []transform.Record {
+	return s.records.List()
 }
 
 // Chat 把已经准备好的请求发给上游，结果以事件的形式交给 emit。
@@ -176,4 +249,14 @@ func (s *Service) resolve(ctx context.Context, model string) (Target, error) {
 		Status: http.StatusNotFound, Type: llm.TypeInvalidRequest, Param: "model", Code: "model_not_found",
 		Message: fmt.Sprintf("模型不存在: %s", model),
 	}
+}
+
+// Rules 返回全部内置规则的说明和当前状态（含命中次数）。
+func (s *Service) Rules() []transform.RuleInfo {
+	return s.transform.Rules()
+}
+
+// Families 返回全部内置的模型家族，连同各自会用上的规则。
+func (s *Service) Families() []transform.FamilyInfo {
+	return s.transform.Families()
 }

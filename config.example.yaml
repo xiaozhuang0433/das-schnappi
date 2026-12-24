@@ -1,10 +1,10 @@
 # das-schnappi 配置示例。
 # 复制为 config.yaml（与可执行文件同目录，或启动时用 -config 指定路径）后按需修改；config.yaml 不进仓库。
-# 没有配置文件时全部使用默认值（也就是去掉本文件里 upstreams、auth 和 apiKeys 之外的内容）。
+# 没有配置文件时全部使用默认值（也就是去掉本文件里 upstreams、auth、apiKeys 和 transform 之外的内容）。
 #
 # 优先级从低到高：默认值 < 本文件 < 环境变量（SCHNAPPI_ADDR / SCHNAPPI_LOG_LEVEL / SCHNAPPI_LOG_FORMAT）。
 # 字段名写错会在启动时报错，不会被悄悄忽略。
-# 路由、转换规则等配置项随后续功能加入。
+# 路由等配置项随后续功能加入。
 
 server:
   # HTTP 监听地址：":8787" 监听全部网卡，"127.0.0.1:8787" 只监听本机
@@ -69,3 +69,23 @@ upstreams:
 # apiKeys:
 #   - name: 我的笔记本
 #     keyHash: "这里换成上一步生成的哈希"
+
+# 结构转换的规则。请求发给上游之前，会按顺序过一遍网关内置的规则（比如把 system 消息放到对话最前面）。
+# 不写这一段就是全部启用，按各规则内置的生效范围来：有的对全部模型生效，有的只对某些模型家族生效。
+# 家族从模型名认出来（qwen2.5:7b、Qwen/Qwen3-8B 都算 qwen），内置的家族和每条规则的说明见控制台的「转换规则」页。
+# 下面是可以做的三种覆盖，按需取用；修改后重启网关生效。
+# transform:
+#   # 把自己的模型归到某个内置的模型家族（qwen、gemma、llama3、mistral…），归进去之后这个家族的规则都会用到它身上。
+#   # 模型名里可以用 * 通配，不区分大小写
+#   families:
+#     qwen:
+#       - my-qwen-ft*
+#   rules:
+#     # 关闭一条规则
+#     system-first:
+#       disabled: true
+#     # 给规则追加或者排除模型。追加的模型哪怕不在规则原本的范围里，也应用这条规则；排除优先于追加。
+#     # 规则的标识见控制台的「转换规则」页
+#     merge-same-role:
+#       models: [acme-chat*]
+#       except: [acme-chat-v1]

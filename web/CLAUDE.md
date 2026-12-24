@@ -30,8 +30,8 @@ src/
 ├── main.ts                       挂载 Vue 应用与路由
 ├── App.vue                       顶层 <RouterView />
 ├── router/index.ts               路由表、占位路由的生成、document.title 同步
-├── types/                        接口与通用类型（system.ts / upstream.ts / auth.ts / icon.ts）
-├── api/                          HTTP 封装（http.ts）与各接口的请求函数（system.ts / upstream.ts / auth.ts）
+├── types/                        接口与通用类型（system.ts / upstream.ts / rules.ts / auth.ts / icon.ts）
+├── api/                          HTTP 封装（http.ts）与各接口的请求函数（system.ts / upstream.ts / rules.ts / auth.ts）
 ├── composables/                  共享状态与通用逻辑（useSession / useClipboard / useBlink）
 ├── utils/nav.ts                  顶部菜单 TOP_NAV：菜单、路由、占位页的标题与说明的唯一来源
 ├── utils/format.ts               时间、运行时长、文件大小的格式化
@@ -43,11 +43,13 @@ src/
 │   ├── UpstreamCard.vue          上游卡片：连通性探测 + 模型列表（窄屏竖排、宽屏表格）
 │   ├── ConfirmDialog.vue         公共确认弹窗（替代浏览器原生 confirm）
 │   ├── ToastStack.vue            公共轻提示（各页面自己维护 toasts 数组，传进来渲染）
+│   ├── RoleList.vue              角色序列：把 "system, user" 显示成一排按角色配色的标签（转换规则页用）
 │   └── mascots/                  概览页的几何角色（HomeMascots）
 └── pages/
     ├── LoginPage.vue             登录页（/login，不需要登录就能访问）
     ├── OverviewPage.vue          概览（/）：网关运行信息 + 功能模块清单
     ├── UpstreamsPage.vue         上游（/upstreams）：配置里的上游及其状态、模型
+    ├── RulesPage.vue             转换规则（/rules）：规则库、模型家族、试一试、最近的转换
     ├── ModulePlaceholderPage.vue 还没有实现的功能模块的占位页（标题与说明取自路由 meta）
     └── NotFoundPage.vue          404 兜底
 ```
@@ -72,9 +74,19 @@ src/
 - `GET /api/v1/system/info` 的 `apiKeys` 是配置了的密钥个数，0 表示对话接口没有鉴权。概览页据此在顶部提示「对话接口没有鉴权」，
   并在运行信息里显示「调用密钥：未配置 / 已配置 N 个」。系统信息还没加载到、或者加载失败时不提示，免得闪出一条不属实警告。
 
+## 转换规则页（改动前先读）
+
+- 规则和模型家族的说明文字（标题、做什么、为什么、每一家的要求和依据）都来自服务端的 `GET /api/v1/rules`。
+  **前端不要另抄一份**：改规则只改服务端，页面自动跟上。
+- 「试一试」调 `POST /api/v1/rules/preview`，请求体只带 `model` 和 `messages`。它不调用上游、不留转换记录；
+  规则的命中次数只统计真实的对话请求，所以试一试前后这个数字不变。
+- 转换记录只含结构（角色序列和改动说明），**不含消息内容**。不要在前端把对话内容存下来或者拼进记录里。
+  记录存在服务端的内存里，最多 200 条，网关重启后清空。
+- 这一页是只读的：关闭规则、划定生效范围在服务端配置的 `transform` 里做，页面上没有开关。
+
 ## 新增一个功能模块的页面
 
-菜单里标了「尚未实现」的模块（路由、转换规则）目前都指向占位页。开始做其中一个时：
+菜单里标了「尚未实现」的模块（目前只有路由）指向占位页。开始做其中一个时：
 
 1. 写 `src/pages/<模块>Page.vue`，在 `src/api/` 里封装它的请求
 2. 在 `src/router/index.ts` 里用它替换对应的占位路由，`meta.nav` 填这个菜单项的 `key`

@@ -46,7 +46,7 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	call, err := s.gateway.Prepare(r.Context(), req)
+	call, err := s.gateway.Prepare(r.Context(), req, requestID(r.Context()))
 	if err != nil {
 		s.writeChatError(w, r, nil, err, false)
 		return
