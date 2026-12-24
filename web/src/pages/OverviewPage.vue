@@ -37,6 +37,7 @@ const rows = computed(() => {
     { label: '运行状态', value: '在线', online: true },
     { label: '版本', value: info.value.version },
     { label: '监听地址', value: info.value.addr },
+    { label: '对话接口', value: 'POST /v1/chat/completions' },
     { label: '启动时间', value: formatTime(info.value.startedAt) },
     { label: '已运行', value: formatUptime(info.value.uptimeSeconds) },
     { label: '日志级别', value: info.value.logLevel },

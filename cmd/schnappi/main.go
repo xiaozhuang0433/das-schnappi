@@ -91,6 +91,7 @@ func run(args []string) error {
 	} else {
 		logger.Warn("没有配置登录账号（auth.users），控制台和管理接口没有鉴权，不要把它暴露到不可信的网络")
 	}
+	logger.Warn("对话接口（/v1/…）目前没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型")
 
 	webFS, err := web.Dist()
 	if err != nil {

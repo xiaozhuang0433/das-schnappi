@@ -147,10 +147,11 @@ func TestSPA(t *testing.T) {
 	}
 }
 
-// 数据面接口还没有实现时，POST 会落到控制台那条规则上，这时要回 JSON 而不是入口页。
+// 对控制台页面发非 GET 请求：要回 JSON 而不是入口页。
 func TestSPA_RejectsNonGET(t *testing.T) {
 	h := newServer(newDiscardLogger()).Handler()
-	for _, target := range []string{"/v1/chat/completions", "/upstreams"} {
+	// /v1 下的接口有自己的处理（回 OpenAI 格式的 404），这里只看控制台页面的那条规则
+	for _, target := range []string{"/upstreams", "/login"} {
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, target, nil))
 

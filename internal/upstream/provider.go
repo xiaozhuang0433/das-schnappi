@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"time"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 )
 
 // Provider 是一类上游的适配器：知道怎么和这种 AI 服务通信。
@@ -15,10 +17,32 @@ type Provider interface {
 	ListModels(ctx context.Context, u Upstream) ([]Model, error)
 }
 
+// ChatProvider 是支持对话的上游适配器。对话是单独的接口：不是每类上游都有对话能力（比如只提供向量接口的）。
+type ChatProvider interface {
+	// Chat 向上游发起一次对话，把结果以事件的形式交给 emit：
+	// 上游的完整响应是一个事件（Delta 是全部文本，Done 为 true）；流式响应则每个分片一个事件，最后一个事件 Done 为 true。
+	// emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
+	// 请求没有完成时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
+	Chat(ctx context.Context, u Upstream, req *llm.ChatRequest, emit func(llm.StreamEvent) error) error
+}
+
+// ChatProviderFor 返回这类上游的对话适配器；这类上游不支持对话时 ok 为 false。
+func ChatProviderFor(u Upstream) (ChatProvider, bool) {
+	provider, ok := providers[u.Type]
+	if !ok {
+		return nil, false
+	}
+	chat, ok := provider.(ChatProvider)
+	return chat, ok
+}
+
 // providerTimeout 是管理类请求（探测、列模型）的最长等待时间。
 const providerTimeout = 15 * time.Second
 
 // providers 是「类型 → 适配器」的登记表，只在包初始化时写入。
 var providers = map[string]Provider{
-	TypeOllama: &ollamaProvider{client: &http.Client{Timeout: providerTimeout}},
+	TypeOllama: &ollamaProvider{
+		client:     &http.Client{Timeout: providerTimeout},
+		chatClient: &http.Client{},
+	},
 }

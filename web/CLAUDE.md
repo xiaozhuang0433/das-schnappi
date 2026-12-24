@@ -20,7 +20,7 @@ npm --prefix web run build        # 类型检查 + 生产构建到 web/dist/
   `dist`，`vite.config.ts` 里的 `keepEmbedPlaceholder` 插件负责把它补回来，不要删。
 - 管理接口在 `/api/…`，统一返回 JSON，出错时响应体是 `{ "error": "说明" }`（前端在 `src/api/http.ts` 里解析），
   `error` 里已经写明是哪一步失败，页面上原样显示，不要再加一层「××失败：」的前缀。
-  数据面接口（OpenAI 兼容的 `/v1/…`）之后直接挂在根路径下，不归前端调用。
+  数据面接口（OpenAI 兼容的 `/v1/…`）挂在根路径下，按 OpenAI 的格式应答（包括错误的格式），前端不调用它。
 - `npm run dev` 默认把请求代理到 `http://127.0.0.1:8787`，Go 服务换了端口时用环境变量 `SCHNAPPI_BACKEND` 覆盖。
 
 ## 目录结构

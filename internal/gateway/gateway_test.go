@@ -1,0 +1,294 @@
+package gateway
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
+)
+
+// tagsServer 是一个只会应答 /api/tags 的测试服务，记录自己被请求了多少次。
+type tagsServer struct {
+	url   string
+	calls atomic.Int32
+	srv   *httptest.Server
+}
+
+func newTagsServer(t *testing.T, models ...string) *tagsServer {
+	t.Helper()
+	body := `{"models":[`
+	for i, m := range models {
+		if i > 0 {
+			body += ","
+		}
+		body += `{"model":"` + m + `","details":{"family":"test"}}`
+	}
+	body += `]}`
+	ts := &tagsServer{}
+	ts.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		ts.calls.Add(1)
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(ts.srv.Close)
+	ts.url = ts.srv.URL
+	return ts
+}
+
+func (ts *tagsServer) upstream(id string) upstream.Upstream {
+	return upstream.Upstream{ID: id, Type: upstream.TypeOllama, BaseURL: ts.url}
+}
+
+func newService(t *testing.T, us ...upstream.Upstream) (*Service, *modelIndex) {
+	t.Helper()
+	m, err := upstream.NewManager(us)
+	if err != nil {
+		t.Fatalf("上游配置: %v", err)
+	}
+	s := New(m)
+	// 测试里把缓存时间固定住，需要过期时再手动拨时钟
+	s.models.ttl = time.Minute
+	s.models.now = time.Now
+	return s, s.models
+}
+
+func wantError(t *testing.T, err error, status int, code string) {
+	t.Helper()
+	var e *llm.Error
+	if !errors.As(err, &e) {
+		t.Fatalf("应返回 *llm.Error，实际 %T: %v", err, err)
+	}
+	if e.Status != status || e.Code != code {
+		t.Errorf("status=%d code=%q，期望 status=%d code=%q（%s）", e.Status, e.Code, status, code, e.Message)
+	}
+}
+
+func TestPrepare_NoUpstream(t *testing.T) {
+	s, _ := newService(t)
+
+	_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "m"})
+
+	wantError(t, err, http.StatusServiceUnavailable, "no_upstream")
+}
+
+func TestPrepare_SingleUpstream(t *testing.T) {
+	a := newTagsServer(t, "a-model")
+	s, _ := newService(t, a.upstream("a"))
+	req := &llm.ChatRequest{
+		Model: "随便写个模型名",
+		Messages: []llm.Message{
+			{Role: llm.RoleUser, Content: "你好"},
+			{Role: llm.RoleSystem, Content: "位置靠后的指令"},
+		},
+	}
+
+	call, err := s.Prepare(context.Background(), req)
+
+	if err != nil {
+		t.Fatalf("Prepare() 报错: %v", err)
+	}
+	if call.Target.Upstream.ID != "a" || call.Target.Model != "随便写个模型名" {
+		t.Errorf("只有一个上游时应直接交给它，模型名原样传递，实际 %+v", call.Target)
+	}
+	// 只有一个上游时不需要查模型列表
+	if a.calls.Load() != 0 {
+		t.Errorf("只有一个上游时不应去查模型列表，实际查了 %d 次", a.calls.Load())
+	}
+	if call.provider == nil {
+		t.Error("应带上这类上游的对话适配器")
+	}
+	// 结构转换已经做过：system 被挪到了最前面，并留下了改动记录
+	if req.Messages[0].Role != llm.RoleSystem || len(call.Changes) != 1 || call.Changes[0].Rule != "system-first" {
+		t.Errorf("转换规则应已应用，实际消息 %+v，改动记录 %+v", req.Messages, call.Changes)
+	}
+}
+
+func TestPrepare_PicksUpstreamByModel(t *testing.T) {
+	a := newTagsServer(t, "a-model", "shared")
+	b := newTagsServer(t, "b-model", "shared")
+	s, _ := newService(t, a.upstream("a"), b.upstream("b"))
+	ctx := context.Background()
+
+	tests := []struct {
+		model string
+		want  string
+	}{
+		{"a-model", "a"},
+		{"b-model", "b"},
+		// 重名的模型归配置里靠前的上游
+		{"shared", "a"},
+	}
+	for _, tt := range tests {
+		call, err := s.Prepare(ctx, &llm.ChatRequest{Model: tt.model, Messages: []llm.Message{{Role: llm.RoleUser, Content: "hi"}}})
+		if err != nil {
+			t.Fatalf("模型 %s: %v", tt.model, err)
+		}
+		if call.Target.Upstream.ID != tt.want || call.Target.Model != tt.model {
+			t.Errorf("模型 %s 应交给上游 %s，实际 %+v", tt.model, tt.want, call.Target)
+		}
+	}
+
+	// 连续几次请求，每个上游的模型列表只查了一次（走了缓存）
+	if a.calls.Load() != 1 || b.calls.Load() != 1 {
+		t.Errorf("模型列表应各查 1 次，实际 a=%d b=%d", a.calls.Load(), b.calls.Load())
+	}
+
+	_, err := s.Prepare(ctx, &llm.ChatRequest{Model: "ghost"})
+	wantError(t, err, http.StatusNotFound, "model_not_found")
+	var e *llm.Error
+	if errors.As(err, &e) && (e.Param != "model" || !strings.Contains(e.Message, "ghost")) {
+		t.Errorf("找不到模型时应指出是哪个参数、哪个模型，实际 %+v", e)
+	}
+}
+
+func TestPrepare_UpstreamsUnreachable(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	dead := upstream.Upstream{ID: "dead", Type: upstream.TypeOllama, BaseURL: closed.URL}
+
+	t.Run("全部问不到", func(t *testing.T) {
+		s, _ := newService(t, dead, upstream.Upstream{ID: "dead-too", Type: upstream.TypeOllama, BaseURL: closed.URL})
+
+		_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "m"})
+
+		// 应该说清楚是上游连不上，而不是说模型不存在
+		wantError(t, err, http.StatusBadGateway, "upstream_unreachable")
+	})
+
+	t.Run("一部分问不到，其余上游里没有这个模型", func(t *testing.T) {
+		s, _ := newService(t, dead, newTagsServer(t, "b-model").upstream("b"))
+
+		_, err := s.Prepare(context.Background(), &llm.ChatRequest{Model: "ghost"})
+
+		wantError(t, err, http.StatusNotFound, "model_not_found")
+	})
+}
+
+func TestModelIndex(t *testing.T) {
+	a := newTagsServer(t, "a-model")
+	_, models := newService(t, a.upstream("a"))
+	ctx := context.Background()
+
+	_, _ = models.List(ctx, "a")
+	_, _ = models.List(ctx, "a")
+	if a.calls.Load() != 1 {
+		t.Fatalf("缓存新鲜时不应重复请求上游，实际请求了 %d 次", a.calls.Load())
+	}
+
+	// 缓存过期后重新去取
+	current := time.Now()
+	models.now = func() time.Time { return current }
+	current = current.Add(2 * time.Minute)
+	_, _ = models.List(ctx, "a")
+	if a.calls.Load() != 2 {
+		t.Errorf("缓存过期后应重新请求上游，实际请求了 %d 次", a.calls.Load())
+	}
+
+	// 上游连不上了：沿用上一次的列表
+	a.srv.Close()
+	current = current.Add(2 * time.Minute)
+	list, err := models.List(ctx, "a")
+	if err != nil || len(list) != 1 || list[0].ID != "a-model" {
+		t.Errorf("上游不可用时应沿用上一次的模型列表，实际 %v, %v", list, err)
+	}
+
+	// 没有这个上游
+	if _, err := models.List(ctx, "ghost"); !errors.Is(err, upstream.ErrNotFound) {
+		t.Errorf("不存在上游应返回 ErrNotFound，实际 %v", err)
+	}
+}
+
+func TestModels(t *testing.T) {
+	a := newTagsServer(t, "a-model", "shared")
+	b := newTagsServer(t, "b-model", "shared")
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	s, _ := newService(t, a.upstream("a"), b.upstream("b"), upstream.Upstream{ID: "dead", Type: upstream.TypeOllama, BaseURL: closed.URL})
+
+	got := s.Models(context.Background())
+
+	want := []string{"a/a-model", "a/shared", "b/b-model"}
+	if len(got) != len(want) {
+		t.Fatalf("得到 %d 项，期望 %d 项: %+v", len(got), len(want), got)
+	}
+	for i, w := range want {
+		if key := got[i].Upstream.ID + "/" + got[i].Model.ID; key != w {
+			t.Errorf("第 %d 项 = %s，期望 %s", i+1, key, w)
+		}
+	}
+
+	// 没有上游时返回空列表而不是 nil
+	empty, _ := newService(t)
+	if models := empty.Models(context.Background()); models == nil || len(models) != 0 {
+		t.Errorf("没有上游时应返回空列表，实际 %#v", models)
+	}
+}
+
+func TestCall_TranslatesUpstreamErrors(t *testing.T) {
+	call := &Call{Target: Target{Upstream: upstream.Upstream{ID: "gpu"}, Model: "qwen2.5:7b"}}
+
+	tests := []struct {
+		name   string
+		err    error
+		status int
+		code   string
+		param  string
+		want   string
+	}{
+		{"连不上", &upstream.Error{Kind: upstream.ErrUnreachable, Message: "连接不上 http://x: connection refused"}, 502, "upstream_unreachable", "", "连不上上游 gpu: 连接不上 http://x: connection refused"},
+		{"响应格式不对", &upstream.Error{Kind: upstream.ErrBadResponse, Message: "x"}, 502, "upstream_bad_response", "", "上游 gpu 的响应不是预期的格式"},
+		{"上游认为请求不合法", &upstream.Error{Kind: upstream.ErrUpstream, Status: 400, UpstreamMessage: "invalid prompt"}, 400, "", "", "上游拒绝了请求: invalid prompt"},
+		{"上游找不到模型", &upstream.Error{Kind: upstream.ErrUpstream, Status: 404, UpstreamMessage: "model 'qwen2.5:7b' not found"}, 404, "model_not_found", "model", "上游 gpu 找不到模型 qwen2.5:7b: model 'qwen2.5:7b' not found"},
+		{"上游不让访问", &upstream.Error{Kind: upstream.ErrUpstream, Status: 403}, 502, "upstream_forbidden", "", "拒绝"},
+		{"上游内部错误", &upstream.Error{Kind: upstream.ErrUpstream, Status: 500, UpstreamMessage: "boom"}, 502, "upstream_error", "", "上游 gpu 出错（HTTP 500）: boom"},
+		{"网关内部的错误", errors.New("数据库密码是 123456"), 500, "internal_error", "", "网关内部错误"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := call.translate(tt.err)
+
+			wantError(t, err, tt.status, tt.code)
+			var e *llm.Error
+			errors.As(err, &e)
+			if e.Param != tt.param || !strings.Contains(e.Message, tt.want) {
+				t.Errorf("param=%q 说明=%q，期望 param=%q 包含 %q", e.Param, e.Message, tt.param, tt.want)
+			}
+			if strings.Contains(e.Message, "123456") {
+				t.Error("网关内部的错误不应把细节透给调用方")
+			}
+		})
+	}
+}
+
+func TestCall_PassesThroughCallerErrors(t *testing.T) {
+	// 适配器返回的、已经是给调用方的错误应原样返回
+	caller := llm.BadParameter("model", "x")
+	if err := (&Call{provider: &fakeChatProvider{err: caller}}).Chat(context.Background(), &llm.ChatRequest{}, nil); !errors.Is(err, caller) {
+		t.Errorf("*llm.Error 应原样返回，实际 %v", err)
+	}
+
+	// 适配器在调用 emit 时拿到的错误（调用方断开了）也应原样返回，不能被当成上游或网关的错误
+	stop := errors.New("调用方已经断开")
+	err := (&Call{provider: &fakeChatProvider{}}).Chat(context.Background(), &llm.ChatRequest{}, func(llm.StreamEvent) error {
+		return stop
+	})
+	if !errors.Is(err, stop) {
+		t.Errorf("emit 的错误应原样返回，实际 %v", err)
+	}
+}
+
+// fakeChatProvider 是一个假的对话适配器：有预设的错误就返回它，否则调用一次 emit。
+type fakeChatProvider struct{ err error }
+
+func (f *fakeChatProvider) Chat(_ context.Context, _ upstream.Upstream, _ *llm.ChatRequest, emit func(llm.StreamEvent) error) error {
+	if f.err != nil {
+		return f.err
+	}
+	return emit(llm.StreamEvent{Delta: "片段"})
+}

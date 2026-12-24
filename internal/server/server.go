@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
+	"github.com/xiaozhuang0433/das-schnappi/internal/gateway"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
@@ -33,6 +34,8 @@ type Options struct {
 	Upstreams *upstream.Manager
 	// Auth 是控制台的登录账号；为 nil 或没有账号时不启用登录，管理接口不需要登录就能访问。
 	Auth *auth.Manager
+	// Gateway 负责把对话请求转发给上游；为 nil 时按 Upstreams 自动建立。
+	Gateway *gateway.Service
 }
 
 // Server 是一个可运行的 HTTP 服务实例。
@@ -44,6 +47,7 @@ type Server struct {
 	startedAt time.Time
 	upstreams *upstream.Manager
 	auth      *auth.Manager
+	gateway   *gateway.Service
 }
 
 // New 创建服务实例；路由与中间件在这里装配。
@@ -65,6 +69,10 @@ func New(opts Options) *Server {
 		startedAt: time.Now(),
 		upstreams: upstreams,
 		auth:      opts.Auth,
+		gateway:   opts.Gateway,
+	}
+	if s.gateway == nil {
+		s.gateway = gateway.New(upstreams)
 	}
 
 	mux := http.NewServeMux()
@@ -74,6 +82,11 @@ func New(opts Options) *Server {
 	mux.HandleFunc("GET /api/auth/session", s.handleSession)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	// 数据面：OpenAI 兼容的对话接口和模型列表，挂在根路径的 /v1 下
+	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
+	mux.HandleFunc("GET "+modelsPath, s.handleModels)
+	// /v1/ 下没有登记的接口：回 OpenAI 格式的 404，不落到控制台页面
+	mux.HandleFunc("/v1/", handleV1NotFound)
 	mux.HandleFunc("GET "+upstreamsPath, s.handleUpstreamList)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/status", s.handleUpstreamStatus)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/models", s.handleUpstreamModels)

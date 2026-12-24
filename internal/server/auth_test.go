@@ -134,7 +134,7 @@ func TestLogin_RequiredForManagementAPI(t *testing.T) {
 
 func TestLogin_RejectsForgedCookie(t *testing.T) {
 	h := newLoginServer(t, true).Handler()
-	forged := &http.Cookie{Name: sessionCookie, Value: "伪造的令牌"}
+	forged := &http.Cookie{Name: sessionCookie, Value: "forged-token"}
 
 	if rec := getWithCookie(h, upstreamsPath, forged); rec.Code != http.StatusUnauthorized {
 		t.Errorf("带着伪造的会话 Cookie 不应通过，实际 %d", rec.Code)

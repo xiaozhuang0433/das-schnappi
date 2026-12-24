@@ -1,10 +1,12 @@
 package upstream
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strings"
@@ -14,7 +16,10 @@ import (
 // ollamaProvider 通过 Ollama 的原生接口（/api/…）和 Ollama 通信。
 // 接口格式见 Ollama 官方文档的 api.md。
 type ollamaProvider struct {
+	// client 用于探测、列模型这类很快的管理请求，带超时。
 	client *http.Client
+	// chatClient 用于对话请求：生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
+	chatClient *http.Client
 }
 
 func (p *ollamaProvider) Check(ctx context.Context, u Upstream) (Status, error) {
@@ -72,29 +77,81 @@ func (p *ollamaProvider) ListModels(ctx context.Context, u Upstream) ([]Model, e
 
 // get 请求上游的一个接口，并把 JSON 响应解析进 v。
 func (p *ollamaProvider) get(ctx context.Context, u Upstream, path string, v any) error {
-	url := strings.TrimRight(u.BaseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	resp, err := p.send(p.client, ctx, u, http.MethodGet, path, nil)
 	if err != nil {
-		return fmt.Errorf("地址不合法: %w", err)
+		return err
 	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := p.client.Do(req)
-	if err != nil {
-		return fmt.Errorf("连接不上 %s: %w", u.BaseURL, unwrapURLError(err))
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("%s 返回了异常状态: %s", path, resp.Status)
-	}
-	if err := json.NewDecoder(resp.Body).Decode(v); err != nil {
-		return fmt.Errorf("%s 的响应不是预期的格式: %w", path, err)
+	defer resp.Close()
+	if err := json.NewDecoder(resp).Decode(v); err != nil {
+		if ctx.Err() != nil {
+			return cancelled(ctx.Err())
+		}
+		return badResponse(fmt.Sprintf("%s 的响应不是预期的格式: %v", path, err))
 	}
 	return nil
 }
 
-// unwrapURLError 把 *url.Error 剥掉：它会再包一层 "Get \"http://…\": "，地址前面已经写过了。
+// send 用 client 向上游发一个请求，返回状态码为 200 时的响应体（调用方负责关闭）。
+func (p *ollamaProvider) send(client *http.Client, ctx context.Context, u Upstream, method, path string, body []byte) (io.ReadCloser, error) {
+	url := strings.TrimRight(u.BaseURL, "/") + path
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, &Error{Kind: ErrUnreachable, Message: "地址不合法: " + err.Error(), Err: err}
+	}
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, cancelled(ctx.Err())
+		}
+		return nil, &Error{
+			Kind:    ErrUnreachable,
+			Message: fmt.Sprintf("连接不上 %s: %v", u.BaseURL, unwrapURLError(err)),
+			Err:     err,
+		}
+	}
+	if resp.StatusCode != http.StatusOK {
+		defer resp.Body.Close()
+		detail := readErrorMessage(resp.Body)
+		message := fmt.Sprintf("%s 返回了异常状态: %s", path, resp.Status)
+		if detail != "" {
+			message += "（" + detail + "）"
+		}
+		return nil, &Error{Kind: ErrUpstream, Status: resp.StatusCode, UpstreamMessage: detail, Message: message}
+	}
+	return resp.Body, nil
+}
+
+// cancelled 把「请求被取消」包装成连不上上游：请求确实没有完成。
+func cancelled(err error) error {
+	return &Error{Kind: ErrUnreachable, Message: "请求没有完成: " + err.Error(), Err: err}
+}
+
+func badResponse(message string) error {
+	return &Error{Kind: ErrBadResponse, Message: message}
+}
+
+// readErrorMessage 取上游在出错响应体里给的说明：Ollama 的格式是 {"error": "…"}；
+// 不是这个格式时退回响应体开头的一小段。
+func readErrorMessage(body io.Reader) string {
+	data, err := io.ReadAll(io.LimitReader(body, 4096))
+	if err != nil {
+		return ""
+	}
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if json.Unmarshal(data, &payload) == nil && payload.Error != "" {
+		return payload.Error
+	}
+	return strings.TrimSpace(string(data))
+}
+
+// unwrapURLError 把 *url.Error 剥掉：它会再包一层 "Post \"http://…\": "，地址前面已经写过了。
 func unwrapURLError(err error) error {
 	var urlErr *url.Error
 	if errors.As(err, &urlErr) {

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/rand"
 	"log/slog"
 	"net/http"
@@ -35,6 +36,9 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 		w.Header().Set("X-Request-Id", requestID)
 
 		rec := &statusRecorder{ResponseWriter: w}
+		// 把请求 ID 放进 ctx：处理函数生成对话响应的 id 时要用
+		r = r.WithContext(context.WithValue(r.Context(), requestIDKey{}, requestID))
+
 		start := time.Now()
 		next.ServeHTTP(rec, r)
 
@@ -91,4 +95,12 @@ func (s *Server) withRecovery(next http.Handler) http.Handler {
 		}()
 		next.ServeHTTP(w, r)
 	})
+}
+
+type requestIDKey struct{}
+
+// requestID 取这次请求的 ID（访问日志里用的那个，也写在 X-Request-Id 响应头里）。
+func requestID(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
 }
