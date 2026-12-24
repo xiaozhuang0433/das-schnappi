@@ -12,8 +12,8 @@ const info = ref<SystemInfo | null>(null);
 const loading = ref(true);
 const error = ref('');
 
-// 还没有实现的功能模块：列出来说明它们各自要做什么，点进去是占位页
-const modules = TOP_NAV.filter((item) => item.pending);
+// 各功能模块：已经能用的标「已实现」，其余点进去是占位页
+const modules = TOP_NAV.filter((item) => item.key !== 'overview');
 
 async function load(): Promise<void> {
   loading.value = true;
@@ -51,7 +51,7 @@ onMounted(load);
       <div class="lg:col-span-7">
         <div class="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h1 class="text-[30px] sm:text-[36px] leading-[1.25] font-semibold tracking-tight text-slate-900">das-schnappi</h1>
-          <span v-if="info" class="hidden sm:inline-flex text-xs font-mono text-slate-500 bg-slate-200/70 px-2 py-0.5 rounded-md">v{{ info.version }}</span>
+          <span v-if="info" class="hidden sm:inline-flex text-xs font-mono text-slate-500 bg-slate-200/70 px-2 py-0.5 rounded-md">{{ info.version }}</span>
         </div>
         <p class="mt-3.5 text-[15px] leading-7 text-slate-600 max-w-[32em]">
           AI 网关：所有 AI 调用的统一入口。在这里配置上游服务，查看路由与消息体转换规则。
@@ -116,9 +116,12 @@ onMounted(load);
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                   <h3 class="text-[15px] font-semibold text-slate-900">{{ m.label }}</h3>
-                  <span class="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700">
-                    <span class="w-2 h-2 rounded-full bg-amber-500" aria-hidden="true"></span>
-                    尚未实现
+                  <span
+                    class="inline-flex items-center gap-1.5 text-xs font-medium"
+                    :class="m.pending ? 'text-amber-700' : 'text-emerald-700'"
+                  >
+                    <span class="w-2 h-2 rounded-full" :class="m.pending ? 'bg-amber-500' : 'bg-emerald-500'" aria-hidden="true"></span>
+                    {{ m.pending ? '尚未实现' : '已实现' }}
                   </span>
                 </div>
                 <p v-if="m.description" class="mt-1 text-[13.5px] leading-6 text-slate-600">{{ m.description }}</p>

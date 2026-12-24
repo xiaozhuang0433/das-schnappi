@@ -3,6 +3,7 @@ import AppShell from '@/layouts/AppShell.vue';
 import ModulePlaceholderPage from '@/pages/ModulePlaceholderPage.vue';
 import NotFoundPage from '@/pages/NotFoundPage.vue';
 import OverviewPage from '@/pages/OverviewPage.vue';
+import UpstreamsPage from '@/pages/UpstreamsPage.vue';
 import { TOP_NAV } from '@/utils/nav';
 
 declare module 'vue-router' {
@@ -37,6 +38,12 @@ export const router = createRouter({
           name: 'overview',
           component: OverviewPage,
           meta: { nav: 'overview', title: '概览' },
+        },
+        {
+          path: 'upstreams',
+          name: 'upstreams',
+          component: UpstreamsPage,
+          meta: { nav: 'upstreams', title: '上游' },
         },
         ...placeholderRoutes,
         {

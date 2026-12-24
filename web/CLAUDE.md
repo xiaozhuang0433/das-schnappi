@@ -18,7 +18,8 @@ npm --prefix web run build        # 类型检查 + 生产构建到 web/dist/
   要让 Go 程序带上新页面，必须先 `npm --prefix web run build` 再重新 `go build`；用 `npm run dev` 联调时不需要。
 - `web/dist/` 不进仓库，只保留 `web/dist/.gitkeep`（`go:embed` 要求目录里至少有一个文件）。vite 每次构建都会清空
   `dist`，`vite.config.ts` 里的 `keepEmbedPlaceholder` 插件负责把它补回来，不要删。
-- 管理接口在 `/api/…`，统一返回 JSON，出错时响应体是 `{ "error": "说明" }`（前端在 `src/api/http.ts` 里解析）。
+- 管理接口在 `/api/…`，统一返回 JSON，出错时响应体是 `{ "error": "说明" }`（前端在 `src/api/http.ts` 里解析），
+  `error` 里已经写明是哪一步失败，页面上原样显示，不要再加一层「××失败：」的前缀。
   数据面接口（OpenAI 兼容的 `/v1/…`）之后直接挂在根路径下，不归前端调用。
 - `npm run dev` 默认把请求代理到 `http://127.0.0.1:8787`，Go 服务换了端口时用环境变量 `SCHNAPPI_BACKEND` 覆盖。
 
@@ -29,33 +30,35 @@ src/
 ├── main.ts                       挂载 Vue 应用与路由
 ├── App.vue                       顶层 <RouterView />
 ├── router/index.ts               路由表、占位路由的生成、document.title 同步
-├── types/                        接口与通用类型（system.ts / icon.ts）
-├── api/                          HTTP 封装（http.ts）与各接口的请求函数（system.ts）
+├── types/                        接口与通用类型（system.ts / upstream.ts / icon.ts）
+├── api/                          HTTP 封装（http.ts）与各接口的请求函数（system.ts / upstream.ts）
 ├── composables/                  通用逻辑（useClipboard / useBlink）
 ├── utils/nav.ts                  顶部菜单 TOP_NAV：菜单、路由、占位页的标题与说明的唯一来源
-├── utils/format.ts               时间与运行时长的格式化
+├── utils/format.ts               时间、运行时长、文件大小的格式化
 ├── styles/index.css              Tailwind 入口、公共组件类（.panel/.btn/.field/.chip…）、过渡类
 ├── layouts/AppShell.vue          页面外壳：AppHeader + <RouterView>
 ├── components/
 │   ├── AppHeader.vue             公共顶栏：品牌 + 菜单（右侧留 #status 插槽）
 │   ├── AppIcon.vue               图标集（图标名见 types/icon.ts）
+│   ├── UpstreamCard.vue          上游卡片：连通性探测 + 模型列表（窄屏竖排、宽屏表格）
 │   ├── ConfirmDialog.vue         公共确认弹窗（替代浏览器原生 confirm）
 │   ├── ToastStack.vue            公共轻提示（各页面自己维护 toasts 数组，传进来渲染）
 │   └── mascots/                  概览页的几何角色（HomeMascots）
 └── pages/
     ├── OverviewPage.vue          概览（/）：网关运行信息 + 功能模块清单
+    ├── UpstreamsPage.vue         上游（/upstreams）：配置里的上游及其状态、模型
     ├── ModulePlaceholderPage.vue 还没有实现的功能模块的占位页（标题与说明取自路由 meta）
     └── NotFoundPage.vue          404 兜底
 ```
 
 ## 新增一个功能模块的页面
 
-菜单里标了「尚未实现」的模块（上游、路由、转换规则）目前都指向占位页。开始做其中一个时：
+菜单里标了「尚未实现」的模块（路由、转换规则）目前都指向占位页。开始做其中一个时：
 
 1. 写 `src/pages/<模块>Page.vue`，在 `src/api/` 里封装它的请求
 2. 在 `src/router/index.ts` 里用它替换对应的占位路由，`meta.nav` 填这个菜单项的 `key`
-3. 在 `src/utils/nav.ts` 的 `TOP_NAV` 里去掉该项的 `pending` 和 `description`（占位路由是由带 `pending`
-   的项自动生成的，去掉后它就不再出现，顶栏上的小圆点也会消失）
+3. 在 `src/utils/nav.ts` 的 `TOP_NAV` 里去掉该项的 `pending`（占位路由是由带 `pending` 的项自动生成的，去掉后它就不再出现，
+   顶栏上的小圆点也会消失，概览页上改标「已实现」）；`description` 留着，概览页的模块清单会显示它
 4. 跑 `npm --prefix web run build` 确认严格类型检查与打包通过
 
 ## 设计约定

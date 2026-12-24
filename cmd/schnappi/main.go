@@ -13,6 +13,7 @@ import (
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/server"
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 	"github.com/xiaozhuang0433/das-schnappi/web"
 )
 
@@ -55,6 +56,13 @@ func run(args []string) error {
 		logger.Info("没有找到配置文件，使用默认值和环境变量", "path", *configPath)
 	}
 
+	// 上游配置有问题在这里就报出来，并指出是哪一个
+	upstreams, err := upstream.NewManager(cfg.Upstreams)
+	if err != nil {
+		return err
+	}
+	logger.Info("已配置的上游", "count", len(cfg.Upstreams))
+
 	webFS, err := web.Dist()
 	if err != nil {
 		return fmt.Errorf("读取控制台页面: %w", err)
@@ -65,10 +73,11 @@ func run(args []string) error {
 	defer stop()
 
 	return server.New(server.Options{
-		Config:  cfg,
-		Logger:  logger,
-		Web:     webFS,
-		Version: version,
+		Config:    cfg,
+		Logger:    logger,
+		Web:       webFS,
+		Version:   version,
+		Upstreams: upstreams,
 	}).Run(ctx)
 }
 

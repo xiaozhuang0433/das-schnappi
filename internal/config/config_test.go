@@ -4,8 +4,11 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
 // writeConfig 在临时目录里写一份配置文件，返回它的路径。
@@ -26,7 +29,7 @@ func TestLoad_NoFileUsesDefaults(t *testing.T) {
 	if fromFile {
 		t.Error("没有指定配置文件时 fromFile 应为 false")
 	}
-	if want := Default(); cfg != want {
+	if want := Default(); !reflect.DeepEqual(cfg, want) {
 		t.Errorf("配置应为默认值，实际 %+v，期望 %+v", cfg, want)
 	}
 }
@@ -73,7 +76,7 @@ func TestLoad_EmptyFileKeepsDefaults(t *testing.T) {
 	if !fromFile {
 		t.Error("空文件也是存在的文件，fromFile 应为 true")
 	}
-	if cfg != Default() {
+	if !reflect.DeepEqual(cfg, Default()) {
 		t.Errorf("空文件应得到默认配置，实际 %+v", cfg)
 	}
 }
@@ -103,6 +106,37 @@ func TestLoad_EmptyEnvIsIgnored(t *testing.T) {
 	}
 	if cfg.Server.Addr != ":8787" {
 		t.Errorf("空环境变量不应生效，Addr = %q", cfg.Server.Addr)
+	}
+}
+
+func TestLoad_Upstreams(t *testing.T) {
+	path := writeConfig(t, `
+upstreams:
+  - id: local
+    name: 本机 Ollama
+    type: ollama
+    baseUrl: http://127.0.0.1:11434
+  - id: remote
+    type: ollama
+    baseUrl: http://10.0.0.8:11434/
+`)
+	cfg, _, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() 报错: %v", err)
+	}
+	want := []upstream.Upstream{
+		{ID: "local", Name: "本机 Ollama", Type: upstream.TypeOllama, BaseURL: "http://127.0.0.1:11434"},
+		{ID: "remote", Type: upstream.TypeOllama, BaseURL: "http://10.0.0.8:11434/"},
+	}
+	if !reflect.DeepEqual(cfg.Upstreams, want) {
+		t.Errorf("Upstreams = %+v，期望 %+v", cfg.Upstreams, want)
+	}
+}
+
+func TestLoad_RejectsUnknownUpstreamField(t *testing.T) {
+	_, _, err := Load(writeConfig(t, "upstreams:\n  - id: local\n    type: ollama\n    base_url: http://127.0.0.1:11434\n"))
+	if err == nil || !strings.Contains(err.Error(), "field base_url not found") {
+		t.Fatalf("上游里写错的字段名应报错，实际: %v", err)
 	}
 }
 

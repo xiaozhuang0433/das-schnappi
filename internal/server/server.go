@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
 // shutdownTimeout 是收到退出信号后，等待在途请求处理完的最长时间。
@@ -27,6 +28,8 @@ type Options struct {
 	Web fs.FS
 	// Version 是网关版本号，原样展示在系统信息里。
 	Version string
+	// Upstreams 是已配置的上游；为 nil 时上游相关的接口按「没有配置上游」处理。
+	Upstreams *upstream.Manager
 }
 
 // Server 是一个可运行的 HTTP 服务实例。
@@ -36,6 +39,7 @@ type Server struct {
 	handler   http.Handler
 	version   string
 	startedAt time.Time
+	upstreams *upstream.Manager
 }
 
 // New 创建服务实例；路由与中间件在这里装配。
@@ -44,17 +48,26 @@ func New(opts Options) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	upstreams := opts.Upstreams
+	if upstreams == nil {
+		// 传一个空列表构造不会失败
+		upstreams, _ = upstream.NewManager(nil)
+	}
 
 	s := &Server{
 		config:    opts.Config,
 		logger:    logger,
 		version:   opts.Version,
 		startedAt: time.Now(),
+		upstreams: upstreams,
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET "+healthPath, s.handleHealth)
 	mux.HandleFunc("GET "+systemInfoPath, s.handleSystemInfo)
+	mux.HandleFunc("GET "+upstreamsPath, s.handleUpstreamList)
+	mux.HandleFunc("GET "+upstreamsPath+"/{id}/status", s.handleUpstreamStatus)
+	mux.HandleFunc("GET "+upstreamsPath+"/{id}/models", s.handleUpstreamModels)
 	// 管理接口没有命中的路径统一回 JSON 404，不落到控制台页面的兜底。
 	// 这一条和下面的 "/" 都不限定方法：ServeMux 不允许「限定方法但路径更宽」与「路径更窄但不限方法」的两条规则并存
 	mux.HandleFunc("/api/", handleAPINotFound)

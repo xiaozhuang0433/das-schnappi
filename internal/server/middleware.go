@@ -51,18 +51,22 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 			level = slog.LevelDebug
 		}
 		if s.logger.Enabled(r.Context(), level) {
-			// 耗时用毫秒：slog 的 JSON 输出会把 time.Duration 写成纳秒整数，不好读
-			elapsed := float64(time.Since(start).Microseconds()) / 1000
 			s.logger.LogAttrs(r.Context(), level, "HTTP 请求",
 				slog.String("requestId", requestID),
 				slog.String("method", r.Method),
 				slog.String("path", r.URL.Path),
 				slog.Int("status", status),
-				slog.Float64("durationMs", elapsed),
+				slog.Float64("durationMs", millis(time.Since(start))),
 				slog.String("remote", r.RemoteAddr),
 			)
 		}
 	})
+}
+
+// millis 把耗时换算成毫秒，保留到微秒。输出成毫秒是因为 slog 的 JSON 输出会把
+// time.Duration 写成纳秒整数，不好读。
+func millis(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000
 }
 
 // withRecovery 把处理请求时的 panic 转成 500 响应并记下堆栈，避免整个进程退出。

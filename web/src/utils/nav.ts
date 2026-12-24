@@ -9,7 +9,9 @@ export interface NavItem {
   icon: IconName;
   /** 还没有实现的功能：顶栏的菜单项上带一个小圆点，页面是占位页 */
   pending?: boolean;
-  /** 占位页上的说明 */
+  /**
+   * 一句话说明：概览页的模块清单里显示；还没有实现的模块，占位页上也显示它
+   */
   description?: string;
 }
 
@@ -24,8 +26,7 @@ export const TOP_NAV: NavItem[] = [
     label: '上游',
     to: '/upstreams',
     icon: 'upstream',
-    pending: true,
-    description: '管理接入网关的 AI 服务（Ollama、vLLM、各类云服务）：地址、鉴权、模型清单与健康状态。',
+    description: '查看接入网关的 AI 服务：是否连得上、有哪些模型。',
   },
   {
     key: 'routes',

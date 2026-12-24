@@ -1,10 +1,10 @@
 # das-schnappi 配置示例。
 # 复制为 config.yaml（与可执行文件同目录，或启动时用 -config 指定路径）后按需修改；config.yaml 不进仓库。
-# 没有配置文件时全部使用默认值，也就是下面这些内容。
+# 没有配置文件时全部使用默认值（也就是去掉本文件里 upstreams 之外的内容）。
 #
 # 优先级从低到高：默认值 < 本文件 < 环境变量（SCHNAPPI_ADDR / SCHNAPPI_LOG_LEVEL / SCHNAPPI_LOG_FORMAT）。
 # 字段名写错会在启动时报错，不会被悄悄忽略。
-# 上游、路由、转换规则等配置项随后续功能加入。
+# 路由、转换规则等配置项随后续功能加入。
 
 server:
   # HTTP 监听地址：":8787" 监听全部网卡，"127.0.0.1:8787" 只监听本机
@@ -15,3 +15,26 @@ log:
   level: info
   # 输出格式：text（便于人读）或 json（便于日志采集）
   format: text
+
+# 接入网关的 AI 服务（上游）。目前支持 ollama 一种类型。
+#   id       网关内的唯一标识，之后的路由配置用它引用这个上游；开始使用后不要再改
+#   name     显示名称，可以不写
+#   type     上游类型，决定用哪个适配器和它通信
+#   baseUrl  上游的根地址
+#
+# 修改后需要重启网关才生效。
+upstreams:
+  - id: local-ollama
+    name: 本机 Ollama
+    type: ollama
+    baseUrl: http://127.0.0.1:11434
+
+  # 再接一个上游，照着加一条即可
+  # - id: gpu-server
+  #   name: 机房的服务器
+  #   type: ollama
+  #   baseUrl: http://192.168.1.20:11434
+
+# 网关跑在容器里时注意：127.0.0.1 指的是容器自己，连不到宿主机上的 Ollama。
+# 把 baseUrl 改成 http://host.docker.internal:11434（Docker Desktop 和 OrbStack 都支持这个名字）。
+# 要连另一台机器上的 Ollama，那边的 Ollama 得监听本机以外的地址（给它设置 OLLAMA_HOST=0.0.0.0）。
