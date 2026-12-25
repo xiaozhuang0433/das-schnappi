@@ -12,6 +12,7 @@ const TONES: Record<string, string> = {
   user: 'bg-sky-50 text-sky-700 border-sky-200/80',
   assistant: 'bg-emerald-50 text-emerald-700 border-emerald-200/80',
   developer: 'bg-amber-50 text-amber-700 border-amber-200/80',
+  tool: 'bg-orange-50 text-orange-700 border-orange-200/80',
 };
 const FALLBACK = 'bg-slate-100 text-slate-600 border-slate-200/80';
 

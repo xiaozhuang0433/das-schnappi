@@ -101,6 +101,16 @@ type transformChange struct {
 type previewMessage struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// ToolCalls 是模型在这一轮发起的工具调用，只有 assistant 消息有。
+	ToolCalls []previewToolCall `json:"tool_calls,omitempty"`
+	// ToolName 是被执行的工具名，只有工具结果（role 为 tool）有。
+	ToolName string `json:"tool_name,omitempty"`
+}
+
+// previewToolCall 是预览里的一次工具调用。不带 id：那是调用方和网关之间对应结果用的，和结构转换无关。
+type previewToolCall struct {
+	Name      string `json:"name"`
+	Arguments string `json:"arguments"`
 }
 
 // rulesPreview 是 POST /api/v1/rules/preview 的响应。
@@ -151,7 +161,11 @@ func (s *Server) handleRulesPreview(w http.ResponseWriter, r *http.Request) {
 	got := s.gateway.Preview(r.Context(), req)
 	messages := make([]previewMessage, 0, len(got.Messages))
 	for _, m := range got.Messages {
-		messages = append(messages, previewMessage{Role: string(m.Role), Content: m.Content})
+		item := previewMessage{Role: string(m.Role), Content: m.Content, ToolName: m.Name}
+		for _, call := range m.ToolCalls {
+			item.ToolCalls = append(item.ToolCalls, previewToolCall{Name: call.Name, Arguments: call.Arguments})
+		}
+		messages = append(messages, item)
 	}
 	writeJSON(w, http.StatusOK, rulesPreview{
 		Model: got.Model, Family: got.Family, Upstream: got.Upstream, Route: got.Route, RouteTargets: got.RouteTargets,

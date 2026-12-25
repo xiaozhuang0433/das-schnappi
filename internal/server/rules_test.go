@@ -173,6 +173,34 @@ func TestRulesPreview(t *testing.T) {
 		}
 	})
 
+	t.Run("带工具调用和工具结果的消息", func(t *testing.T) {
+		h := newProxyServer(t, newFakeOllama(t)).Handler()
+		// 这一家要求角色交替：开头的两条 user 消息合并，工具调用和工具结果原样保留
+		body := `{"model":"mistral-nemo","messages":[
+			{"role":"user","content":"巴黎的天气"},{"role":"user","content":"东京的呢"},
+			{"role":"assistant","content":null,"tool_calls":[
+				{"id":"call_a","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Paris\"}"}},
+				{"id":"call_b","type":"function","function":{"name":"get_time","arguments":"{}"}}]},
+			{"role":"tool","content":"12 点","tool_call_id":"call_b"},
+			{"role":"tool","content":"晴","tool_call_id":"call_a"}]}`
+
+		var got rulesPreview
+		decodeJSON(t, postPreview(t, h, body), &got)
+
+		want := []previewMessage{
+			{Role: "user", Content: "巴黎的天气\n\n东京的呢"},
+			{Role: "assistant", ToolCalls: []previewToolCall{
+				{Name: "get_weather", Arguments: `{"city":"Paris"}`},
+				{Name: "get_time", Arguments: "{}"},
+			}},
+			{Role: "tool", Content: "12 点", ToolName: "get_time"},
+			{Role: "tool", Content: "晴", ToolName: "get_weather"},
+		}
+		if got.After != "user, assistant, tool, tool" || !reflect.DeepEqual(got.Messages, want) {
+			t.Errorf("转换之后的消息不符合预期:\n实际 %q → %+v\n期望 user, assistant, tool, tool → %+v", got.After, got.Messages, want)
+		}
+	})
+
 	t.Run("没有配置上游也能试", func(t *testing.T) {
 		h := New(Options{Config: config.Default(), Logger: newDiscardLogger(), Web: testWeb}).Handler()
 
@@ -196,7 +224,7 @@ func TestRulesPreview(t *testing.T) {
 			{"不是 JSON", `{model: m}`, http.StatusBadRequest, "不是合法的 JSON"},
 			{"没有 model", `{"messages":[{"role":"user","content":"hi"}]}`, http.StatusBadRequest, "必须提供 model"},
 			{"没有 messages", `{"model":"m"}`, http.StatusBadRequest, "messages"},
-			{"用了还不支持的参数", `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`, http.StatusBadRequest, "暂不支持工具调用"},
+			{"用了还不支持的参数", `{"model":"m","messages":[{"role":"user","content":"hi"}],"logprobs":true}`, http.StatusBadRequest, "暂不支持 logprobs"},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {

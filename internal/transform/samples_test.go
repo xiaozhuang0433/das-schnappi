@@ -90,6 +90,33 @@ var samples = []sample{
 		rules:  []string{"merge-same-role"},
 	},
 
+	{
+		name:   "Mistral：工具结果和带工具调用的消息不参与合并，其余的照常合并",
+		model:  "mistral-nemo",
+		family: "mistral",
+		in: []llm.Message{
+			msg(llm.RoleUser, "巴黎的天气"), msg(llm.RoleUser, "东京的呢"),
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "a", Name: "get_weather", Arguments: `{"city":"Paris"}`}, {ID: "b", Name: "get_weather", Arguments: `{"city":"Tokyo"}`}}},
+			{Role: llm.RoleTool, Content: "晴", ToolCallID: "a", Name: "get_weather"},
+			{Role: llm.RoleTool, Content: "雨", ToolCallID: "b", Name: "get_weather"},
+			msg(llm.RoleAssistant, "巴黎晴，东京雨。"),
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c", Name: "get_time", Arguments: "{}"}}},
+			{Role: llm.RoleTool, Content: "12 点", ToolCallID: "c", Name: "get_time"},
+			msg(llm.RoleUser, "谢谢"),
+		},
+		want: []llm.Message{
+			msg(llm.RoleUser, "巴黎的天气\n\n东京的呢"),
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "a", Name: "get_weather", Arguments: `{"city":"Paris"}`}, {ID: "b", Name: "get_weather", Arguments: `{"city":"Tokyo"}`}}},
+			{Role: llm.RoleTool, Content: "晴", ToolCallID: "a", Name: "get_weather"},
+			{Role: llm.RoleTool, Content: "雨", ToolCallID: "b", Name: "get_weather"},
+			msg(llm.RoleAssistant, "巴黎晴，东京雨。"),
+			{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "c", Name: "get_time", Arguments: "{}"}}},
+			{Role: llm.RoleTool, Content: "12 点", ToolCallID: "c", Name: "get_time"},
+			msg(llm.RoleUser, "谢谢"),
+		},
+		rules: []string{"merge-same-role"},
+	},
+
 	// Llama 2：角色必须交替，system 只能是第一条
 	{
 		name:   "Llama 2：多条 system 合并置顶",

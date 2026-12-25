@@ -24,7 +24,7 @@ const chatBody = `{"model":"qwen2.5:7b","messages":[{"role":"user","content":"�
 
 // chatOllama 是一个行为像 Ollama 的测试服务：应答 /api/chat 和 /api/tags，并记下最近一次收到的对话请求。
 // 请求里的模型名决定它怎么应答：正常模型照常回答；missing 返回 404；rejected 返回 400；
-// broken-stream 流到一半就断开。
+// broken-stream 流到一半就断开；tools、single-tool、no-tools 是会用工具的模型（见 toolModelReply）。
 type chatOllama struct {
 	*httptest.Server
 	mu   sync.Mutex
@@ -71,6 +71,11 @@ func newFakeOllama(t *testing.T) *chatOllama {
 		case "broken-stream":
 			_, _ = w.Write([]byte(streamReply[0] + "\n"))
 			return
+		case "tools", "single-tool", "no-tools":
+			// 会调用工具的模型（见 tools_test.go）；不适用时照常回答
+			if toolModelReply(w, req, stream) {
+				return
+			}
 		}
 		if !stream {
 			_, _ = w.Write([]byte(`{"model":"qwen2.5:7b","created_at":"2026-12-24T09:00:00+08:00","message":{"role":"assistant","content":"你好！很高兴见到你。"},"done":true,"prompt_eval_count":8,"eval_count":12,"eval_duration":1000}`))
@@ -320,7 +325,8 @@ func TestChatCompletions_BadRequests(t *testing.T) {
 		{"请求体是空的", ``, "invalid_json", "", "不是合法的 JSON"},
 		{"缺 model", `{"messages":[{"role":"user","content":"hi"}]}`, "", "model", "必须提供 model"},
 		{"参数拼错", `{"model":"m","messages":[{"role":"user","content":"hi"}],"temperautre":1}`, "", "temperautre", "无法识别的参数"},
-		{"用了工具", `{"model":"m","messages":[{"role":"user","content":"hi"}],"tools":[]}`, "unsupported", "tools", "暂不支持工具调用"},
+		{"要求必须调用工具", `{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}`, "unsupported", "tool_choice", "暂不支持 tool_choice 为 required"},
+		{"工具结果没有对应的调用", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "", "messages[1]", "必须紧跟在带 tool_calls 的 assistant 消息后面"},
 		{"带图片", `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, "unsupported", "messages[0].content", "暂不支持 image_url"},
 	}
 	for _, tt := range tests {

@@ -71,6 +71,7 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request, req *llm.ChatR
 	var res llm.ChatResponse
 	call, err := s.gateway.Chat(r.Context(), req, requestID(r.Context()), func(_ *gateway.Call, ev llm.StreamEvent) error {
 		res.Content += ev.Delta
+		res.ToolCalls = append(res.ToolCalls, ev.ToolCalls...)
 		res.FinishReason, res.Usage = ev.FinishReason, ev.Usage
 		return nil
 	})

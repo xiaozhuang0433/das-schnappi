@@ -360,7 +360,14 @@ onMounted(load);
                 <ol class="mt-2 max-h-72 space-y-2 overflow-y-auto">
                   <li v-for="(item, i) in preview.messages" :key="i" class="flex items-start gap-2.5">
                     <RoleList :roles="item.role" />
-                    <span class="min-w-0 flex-1 text-[13px] leading-6 text-slate-800 whitespace-pre-wrap break-words">{{ item.content || '（空）' }}</span>
+                    <div class="min-w-0 flex-1 text-[13px] leading-6 text-slate-800">
+                      <!-- 工具结果前面标出是哪个工具的；带工具调用的消息可以没有正文，这时不写「（空）」 -->
+                      <span v-if="item.tool_name" class="mr-1.5 font-mono text-xs text-orange-700">{{ item.tool_name }}</span>
+                      <span class="whitespace-pre-wrap break-words">{{ item.content || (item.tool_calls?.length ? '' : '（空）') }}</span>
+                      <div v-for="(call, j) in item.tool_calls" :key="j" class="font-mono text-xs leading-5 text-slate-600 break-all">
+                        <span class="text-orange-700">调用工具</span> {{ call.name }}<span class="text-slate-500"> {{ call.arguments }}</span>
+                      </div>
+                    </div>
                   </li>
                 </ol>
               </div>

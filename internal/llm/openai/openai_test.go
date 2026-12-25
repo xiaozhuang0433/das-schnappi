@@ -2,6 +2,7 @@ package openai
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -49,7 +50,7 @@ func TestDecodeChatRequest(t *testing.T) {
 	got, _ := json.Marshal(req)
 	exp, _ := json.Marshal(want)
 	// 中间格式没有 JSON 标签，不能直接比较序列化结果，所以逐项比
-	if req.Model != want.Model || !equalMessages(req.Messages, want.Messages) || !eq(req.Temperature, want.Temperature) ||
+	if req.Model != want.Model || !reflect.DeepEqual(req.Messages, want.Messages) || !eq(req.Temperature, want.Temperature) ||
 		!eq(req.TopP, want.TopP) || !eq(req.MaxTokens, want.MaxTokens) || strings.Join(req.Stop, "") != strings.Join(want.Stop, "") ||
 		!eq(req.Seed, want.Seed) || !eq(req.FrequencyPenalty, want.FrequencyPenalty) || req.PresencePenalty != nil ||
 		!req.JSONMode || !req.Stream || !req.IncludeUsage {
@@ -63,18 +64,6 @@ func eq[T comparable](a, b *T) bool {
 		return a == b
 	}
 	return *a == *b
-}
-
-func equalMessages(a, b []llm.Message) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func TestDecodeChatRequest_Minimal(t *testing.T) {
@@ -145,6 +134,9 @@ func TestDecodeChatRequest_AcceptsVariants(t *testing.T) {
 	}
 }
 
+// manyTools 是 129 个工具定义：比 OpenAI 规定的上限多一个。
+var manyTools = `[` + strings.TrimSuffix(strings.Repeat(`{"type":"function","function":{"name":"f"}},`, 129), ",") + `]`
+
 func TestDecodeChatRequest_Rejects(t *testing.T) {
 	const base = `"model":"m","messages":[{"role":"user","content":"hi"}]`
 	tests := []struct {
@@ -162,9 +154,34 @@ func TestDecodeChatRequest_Rejects(t *testing.T) {
 		{"messages 是空的", `{"model":"m","messages":[]}`, "必须提供 messages", "messages", ""},
 		{"参数名拼错", `{` + base + `,"temperautre":0.5}`, "无法识别的参数: temperautre", "temperautre", ""},
 		{"参数类型不对", `{` + base + `,"temperature":"high"}`, "参数 temperature 的类型不对", "temperature", ""},
-		{"用了工具", `{` + base + `,"tools":[{"type":"function"}]}`, "暂不支持工具调用", "tools", "unsupported"},
-		{"消息里有工具调用", `{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":[{"id":"1"}]}]}`, "暂不支持带工具调用的消息", "messages[0]", "unsupported"},
-		{"tool 角色的消息", `{"model":"m","messages":[{"role":"tool","content":"结果"}]}`, "暂不支持工具调用相关的消息", "messages[0].role", "unsupported"},
+		{"消息里有函数调用", `{"model":"m","messages":[{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"}}]}`, "暂不支持函数调用相关的消息", "messages[0]", "unsupported"},
+		// ---- 工具定义和 tool_choice ----
+		{"工具定义没带 type", `{` + base + `,"tools":[{"function":{"name":"f"}}]}`, "工具定义必须带 type", "tools[0].type", ""},
+		{"工具类型不是 function", `{` + base + `,"tools":[{"type":"web_search"}]}`, "暂不支持 function 之外的工具类型", "tools[0].type", "unsupported"},
+		{"工具名不合法", `{` + base + `,"tools":[{"type":"function","function":{"name":"查 天气"}}]}`, "工具名只能由字母", "tools[0].function.name", ""},
+		{"工具要求 strict", `{` + base + `,"tools":[{"type":"function","function":{"name":"f","strict":true}}]}`, "暂不支持 strict", "tools[0].function.strict", "unsupported"},
+		{"工具的 parameters 不是对象", `{` + base + `,"tools":[{"type":"function","function":{"name":"f","parameters":[]}}]}`, "parameters 必须是一个 JSON 对象", "tools[0].function.parameters", ""},
+		{"工具太多", `{` + base + `,"tools":` + manyTools + `}`, "工具最多 128 个", "tools", ""},
+		{"tools 不是数组", `{` + base + `,"tools":{"type":"function"}}`, "参数 tools 必须是工具定义组成的数组", "tools", ""},
+		{"tool_choice 是 required", `{` + base + `,"tool_choice":"required"}`, "暂不支持 tool_choice 为 required", "tool_choice", "unsupported"},
+		{"tool_choice 指定了函数", `{` + base + `,"tool_choice":{"type":"function","function":{"name":"f"}}}`, "暂不支持用 tool_choice 指定函数", "tool_choice", "unsupported"},
+		{"tool_choice 不认识", `{` + base + `,"tool_choice":"maybe"}`, "参数 tool_choice 必须是", "tool_choice", ""},
+		{"tool_choice 不是字符串也不是对象", `{` + base + `,"tool_choice":42}`, "参数 tool_choice 必须是", "tool_choice", ""},
+		{"tool_choice 指定函数但没写函数名", `{` + base + `,"tool_choice":{"type":"function"}}`, "参数 tool_choice 必须是", "tool_choice", ""},
+		// ---- 消息里的工具调用和工具结果 ----
+		{"不是 assistant 的消息带了 tool_calls", `{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`, "只有 assistant 消息能带 tool_calls", "messages[0].tool_calls", ""},
+		{"工具调用没带 id", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "工具调用必须带 id", "messages[0].tool_calls[0].id", ""},
+		{"工具调用的类型不是 function", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"custom","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "暂不支持 function 之外的工具调用", "messages[0].tool_calls[0].type", "unsupported"},
+		{"工具调用的 arguments 不是字符串", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":{"a":1}}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "arguments 必须是字符串", "messages[0].tool_calls[0].function.arguments", ""},
+		{"工具调用的 arguments 不是 JSON 对象", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"[1,2]"}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "arguments 必须是一个 JSON 对象", "messages[0].tool_calls[0].function.arguments", ""},
+		{"工具结果没带 tool_call_id", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","content":"晴"}]}`, "工具结果必须带 tool_call_id", "messages[2].tool_call_id", ""},
+		{"工具结果没有对应的调用", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "role 为 tool 的消息必须紧跟在带 tool_calls 的 assistant 消息后面", "messages[1]", ""},
+		{"工具调用没有结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}]}`, "还没有结果：get_weather", "messages", ""},
+		{"工具调用之后接的不是工具结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"user","content":"继续"}]}`, "还没有结果：get_weather", "messages[2]", ""},
+		{"两次调用只回了一条结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}},{"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_1"},{"role":"user","content":"继续"}]}`, "还没有结果：get_time", "messages[3]", ""},
+		{"工具结果对不上调用", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_9"}]}`, "这条工具结果对应的调用不在前一条 assistant 消息的 tool_calls 里", "messages[2].tool_call_id", ""},
+		{"同一次调用回了两条结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_1"},{"role":"tool","content":"雨","tool_call_id":"call_1"}]}`, "同一次工具调用只能回一条结果", "messages[3].tool_call_id", ""},
+		{"同一条消息里工具调用的 id 重复", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}},{"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_1"},{"role":"tool","content":"12 点","tool_call_id":"call_1"}]}`, "同一条 assistant 消息里，工具调用的 id 不能重复", "messages[1].tool_calls[1].id", ""},
 		{"图片内容", `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, "暂不支持 image_url", "messages[0].content", "unsupported"},
 		{"角色不认识", `{"model":"m","messages":[{"role":"robot","content":"hi"}]}`, `当前是 "robot"`, "messages[0].role", ""},
 		{"内容格式不对", `{"model":"m","messages":[{"role":"user","content":42}]}`, "内容必须是字符串", "messages[0].content", ""},

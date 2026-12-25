@@ -182,6 +182,9 @@ func (s *Service) prepare(target Target, route string, req *llm.ChatRequest, tra
 // 和调用方断开都不换目标。emit 自己返回的错误（调用方断开了）原样返回。
 // req 不会被修改：每个目标拿到的是按它那边的模型转换过的副本。
 //
+// 调用方不许一次调用多个工具（req.ParallelToolCalls 为 false）时，一次应答里只把第一个工具调用交给它：
+// 模型多出来的调用丢掉，上游那边的请求不受影响。
+//
 // 返回的 Call 是应答的那一次；全部失败时是第一个真正发出去过的尝试，选不出去处时为 nil。
 func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, emit func(*Call, llm.StreamEvent) error) (*Call, error) {
 	p, err := s.plan(ctx, req.Model, s.draw)
@@ -192,6 +195,8 @@ func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, 
 		sent     *Call           // 第一个真正发出去过的尝试：全部失败时按它来说明
 		failures []targetFailure // 失败过的尝试，按先后
 		counted  bool            // 这次请求的规则命中记过没有
+		// singleToolCall 表示调用方不许一次应答里有多个工具调用
+		singleToolCall = req.ParallelToolCalls != nil && !*req.ParallelToolCalls
 	)
 	for i, target := range p.targets {
 		// 每个目标各拿一份副本：结构转换会就地修改请求，而各个目标那边的模型可能属于不同的家族
@@ -202,10 +207,28 @@ func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, 
 			counted = true
 			var emitted bool
 			var fromUpstream bool
+			var kept int    // 不许并行调用工具时，已经交给调用方的工具调用个数
+			var dropped int // 因此丢掉的工具调用个数
 			fromUpstream, err = call.chat(ctx, attempt, func(ev llm.StreamEvent) error {
 				emitted = true
+				if singleToolCall {
+					// 调用方说了不许一次调用多个工具：只把第一个交给它。模型多出来的调用丢掉，留到下一轮再说
+					switch {
+					case kept >= 1:
+						dropped += len(ev.ToolCalls)
+						ev.ToolCalls = nil
+					case len(ev.ToolCalls) > 1:
+						dropped += len(ev.ToolCalls) - 1
+						ev.ToolCalls = ev.ToolCalls[:1]
+					}
+					kept += len(ev.ToolCalls)
+				}
 				return emit(call, ev)
 			})
+			if dropped > 0 {
+				s.logger.Debug("调用方不许并行调用工具，只保留了第一个", "requestId", trace,
+					"upstream", target.Upstream.ID, "model", target.Model, "dropped", dropped)
+			}
 			if err == nil {
 				return call, nil
 			}

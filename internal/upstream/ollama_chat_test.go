@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -104,7 +105,7 @@ func TestOllamaProvider_Chat_NonStream(t *testing.T) {
 	}
 	got := events()
 	want := []llm.StreamEvent{{Delta: "Hello! How are you today?", Done: true, FinishReason: llm.FinishStop, Usage: llm.Usage{PromptTokens: 26, CompletionTokens: 298, TotalTokens: 324}}}
-	if len(got) != 1 || got[0] != want[0] {
+	if !reflect.DeepEqual(got, want) {
 		t.Errorf("事件不符合预期:\n实际 %+v\n期望 %+v", got, want)
 	}
 }
@@ -185,13 +186,8 @@ func TestOllamaProvider_Chat_Stream(t *testing.T) {
 		{Delta: " sky"},
 		{Delta: "", Done: true, FinishReason: llm.FinishStop, Usage: llm.Usage{PromptTokens: 26, CompletionTokens: 282, TotalTokens: 308}},
 	}
-	if len(got) != len(want) {
-		t.Fatalf("得到 %d 个事件，期望 %d 个: %+v", len(got), len(want), got)
-	}
-	for i := range want {
-		if got[i] != want[i] {
-			t.Errorf("第 %d 个事件 = %+v，期望 %+v", i+1, got[i], want[i])
-		}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("事件不符合预期:\n实际 %+v\n期望 %+v", got, want)
 	}
 }
 

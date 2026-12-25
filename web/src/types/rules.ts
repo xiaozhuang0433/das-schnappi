@@ -78,8 +78,25 @@ export interface TransformPreview {
   before: string;
   after: string;
   /** 转换之后的消息 */
-  messages: { role: string; content: string }[];
+  messages: PreviewMessage[];
   changes: TransformChange[];
+}
+
+/** 试一试的结果里的一条消息 */
+export interface PreviewMessage {
+  role: string;
+  content: string;
+  /** 模型在这一轮发起的工具调用，只有 assistant 消息有 */
+  tool_calls?: PreviewToolCall[];
+  /** 被执行的工具名，只有工具结果（role 为 tool）有 */
+  tool_name?: string;
+}
+
+/** 试一试的结果里的一次工具调用（没有 id：它只用来把工具结果和调用对应上，和结构转换无关） */
+export interface PreviewToolCall {
+  name: string;
+  /** 参数，一个 JSON 对象的文本 */
+  arguments: string;
 }
 
 /** 一条转换记录（只记结构，不记消息内容） */

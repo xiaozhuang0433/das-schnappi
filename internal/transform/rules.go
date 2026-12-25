@@ -89,18 +89,22 @@ var SystemFirst = Rule{
 // 有的家族（Llama 2、Gemma、Mistral）的对话模板要求 user 和 assistant 严格交替，
 // 连续两条同角色的消息会让模板报错。合并之后角色交替，内容一条不少。
 // 对模板接受连续同角色消息的模型（Qwen、Llama 3 等）不做这项合并：它们本来就按原样处理，不必改动请求。
+//
+// 工具结果（role 为 tool）和带工具调用的消息不参与合并：模型发起的每一次调用和它的结果是一一对应的，
+// 并成一条就对不上了。一轮里有好几个工具结果时，它们仍然连续排着。
 var MergeSameRole = Rule{
 	ID:          RuleMergeSameRole,
 	Title:       "连续同角色消息合并",
-	Description: "把相邻的同角色消息合并成一条，内容之间空一行。",
-	Why:         "Llama 2、Gemma、Mistral 的对话模板要求 user 和 assistant 严格交替，连续两条同角色的消息会让模板报错。合并之后角色交替，内容一条不少。",
-	Families:    []string{"llama2", "gemma", "mistral"},
+	Description: "把相邻的同角色消息合并成一条，内容之间空一行。工具结果（role 为 tool）和带工具调用的消息不参与合并。",
+	Why: "Llama 2、Gemma、Mistral 的对话模板要求 user 和 assistant 严格交替，连续两条同角色的消息会让模板报错。合并之后角色交替，内容一条不少。" +
+		"工具调用和它的结果一一对应，合并就对不上了，所以这类消息原样保留。",
+	Families: []string{"llama2", "gemma", "mistral"},
 	Apply: func(_ Context, req *llm.ChatRequest) []Change {
 		// 另起一个切片：不改动调用方传进来的那个
 		merged := make([]llm.Message, 0, len(req.Messages))
 		counts := make([]int, 0, len(req.Messages)) // counts[i]：merged[i] 由原来的几条合并而来
 		for _, m := range req.Messages {
-			if n := len(merged); n > 0 && merged[n-1].Role == m.Role {
+			if n := len(merged); n > 0 && mergeable(merged[n-1]) && mergeable(m) && merged[n-1].Role == m.Role {
 				merged[n-1].Content = joinContent(merged[n-1].Content, m.Content)
 				counts[n-1]++
 				continue
@@ -121,6 +125,11 @@ var MergeSameRole = Rule{
 		req.Messages = merged
 		return []Change{{Rule: RuleMergeSameRole, Detail: "合并了 " + strconv.Itoa(len(groups)) + " 处连续的同角色消息：" + strings.Join(groups, "，")}}
 	},
+}
+
+// mergeable 判断一条消息能不能和相邻的同角色消息合并：工具结果和带工具调用的消息不能。
+func mergeable(m llm.Message) bool {
+	return m.Role != llm.RoleTool && len(m.ToolCalls) == 0
 }
 
 // joinContent 把两条消息的内容接在一起，中间空一行；有空的时候不留下多余的空行。
