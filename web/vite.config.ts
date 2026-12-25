@@ -3,8 +3,8 @@ import { fileURLToPath, URL } from 'node:url';
 import vue from '@vitejs/plugin-vue';
 import { defineConfig, type Plugin } from 'vite';
 
-// 开发模式下把后端接口代理到本机 Go 服务（默认 8787，可用 SCHNAPPI_BACKEND 覆盖）
-const backend = process.env.SCHNAPPI_BACKEND || 'http://127.0.0.1:8787';
+// 开发模式下把后端接口代理到本机 Go 服务（默认 11435，可用 SCHNAPPI_BACKEND 覆盖）
+const backend = process.env.SCHNAPPI_BACKEND || 'http://127.0.0.1:11435';
 
 /**
  * 构建产物会编进 Go 程序（web/embed.go 的 go:embed all:dist），而 go:embed 要求 dist 里至少有一个文件。

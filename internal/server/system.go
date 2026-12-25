@@ -22,7 +22,7 @@ type systemInfo struct {
 	GoVersion     string    `json:"goVersion"`
 	StartedAt     time.Time `json:"startedAt"`
 	UptimeSeconds int64     `json:"uptimeSeconds"`
-	// Addr 是实际的监听地址，配置为 ":8787" 时原样返回。
+	// Addr 是实际的监听地址，配置为 ":11435" 时原样返回。
 	Addr     string `json:"addr"`
 	LogLevel string `json:"logLevel"`
 	// APIKeys 是配置了的调用密钥个数；0 表示对话接口没有鉴权。

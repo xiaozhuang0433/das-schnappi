@@ -6,7 +6,7 @@ export interface SystemInfo {
   /** 启动时间，ISO 8601 格式 */
   startedAt: string;
   uptimeSeconds: number;
-  /** 实际监听的地址，配置成 ":8787" 时原样返回 */
+  /** 实际监听的地址，配置成 ":11435" 时原样返回 */
   addr: string;
   logLevel: string;
   /** 配置了的调用密钥个数；0 表示对话接口（/v1/…）没有鉴权 */

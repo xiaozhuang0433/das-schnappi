@@ -9,15 +9,15 @@
 #      --build-arg GOPROXY=https://nexus.example.com/repository/go/ \
 #      -t das-schnappi .）
 # 运行（把数据卷挂上：配置存在卷里的数据库文件中，不挂的话容器删掉配置就没了）：
-#   docker run -d --name schnappi -p 8787:8787 --restart unless-stopped -v schnappi-data:/app/data das-schnappi
-#   控制台：http://127.0.0.1:8787 ；存活探测：GET /api/health
+#   docker run -d --name schnappi -p 11435:11435 --restart unless-stopped -v schnappi-data:/app/data das-schnappi
+#   控制台：http://127.0.0.1:11435 ；存活探测：GET /api/health
 #   第一次打开控制台要创建登录账号，需要设置码：docker logs schnappi
 #   进不去控制台时（密码忘了、设置码丢了）重置账号，改完要重启容器：
 #     docker exec -it schnappi schnappi user set -username admin
 #   上游、登录账号、调用密钥、转换规则都在控制台里配置，改完立即生效，不用重启；
 #   环境变量可覆盖启动参数：SCHNAPPI_ADDR、SCHNAPPI_LOG_LEVEL、SCHNAPPI_LOG_FORMAT、SCHNAPPI_DB
 #   要用配置文件（只有启动参数）时挂载进去并指定路径：
-#     docker run -d -p 8787:8787 -v schnappi-data:/app/data -v ./config.yaml:/app/config.yaml:ro das-schnappi
+#     docker run -d -p 11435:11435 -v schnappi-data:/app/data -v ./config.yaml:/app/config.yaml:ro das-schnappi
 #
 # 基础镜像默认走 DaoCloud 镜像站（Docker Hub 直连在国内网络经常拉不动；它的镜像摘要与 Docker Hub 官方一致），
 # 网络环境变化时用 --build-arg 覆盖下面三个镜像。换源之前先核对摘要，两者应当相同：
@@ -68,7 +68,7 @@ FROM ${BASE_IMAGE}
 # 直接从编译阶段拷贝，这一步不联网（alpine 镜像自带 wget，存活探测用它）
 COPY --from=go-build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 
-# 不用 root 运行：8787 不是特权端口，需要写权限的只有下面这个数据目录
+# 不用 root 运行：11435 不是特权端口，需要写权限的只有下面这个数据目录
 RUN adduser -D -u 10001 schnappi
 WORKDIR /app
 # 配置（上游、登录账号、调用密钥、转换规则）存在 /app/data 下的一个 SQLite 数据库里，数据库文件里的相对路径
@@ -78,11 +78,11 @@ RUN mkdir -p /app/data && chown schnappi:schnappi /app/data && chmod 700 /app/da
 USER schnappi
 COPY --from=go-build /out/schnappi /usr/local/bin/schnappi
 
-EXPOSE 8787
+EXPOSE 11435
 
 # 存活探测：GET /api/health 有应答即视为进程存活。
-# 探测地址写死了 8787：用 SCHNAPPI_ADDR 换了监听端口时，要在 docker run 里用 --health-cmd 覆盖（或 --no-healthcheck）
+# 探测地址写死了 11435：用 SCHNAPPI_ADDR 换了监听端口时，要在 docker run 里用 --health-cmd 覆盖（或 --no-healthcheck）
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-  CMD ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8787/api/health"]
+  CMD ["wget", "-q", "-O", "/dev/null", "http://127.0.0.1:11435/api/health"]
 
 ENTRYPOINT ["/usr/local/bin/schnappi"]

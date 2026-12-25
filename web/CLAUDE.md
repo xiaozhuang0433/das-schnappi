@@ -7,7 +7,7 @@ das-schnappi 控制台前端工程：Vue 3 + TypeScript + Vite + vue-router + Ta
 ```bash
 # 在仓库根执行（或 cd web 后去掉 --prefix web）
 npm --prefix web install          # 安装依赖（只装到 web/node_modules，不装全局）
-npm --prefix web run dev          # 本地热重载（:5173，把 /api 代理到 :8787 的 Go 服务）
+npm --prefix web run dev          # 本地热重载（:5173，把 /api 代理到 :11435 的 Go 服务）
 npm --prefix web run typecheck    # 仅做 TypeScript + Vue 模板严格类型检查
 npm --prefix web run build        # 类型检查 + 生产构建到 web/dist/
 ```
@@ -23,7 +23,7 @@ npm --prefix web run build        # 类型检查 + 生产构建到 web/dist/
   数据面接口（OpenAI 兼容的 `/v1/…`）挂在根路径下，按 OpenAI 的格式应答（包括错误的格式），前端不调用它。
 - **配置都在控制台里改**：上游、登录账号、调用密钥、转换规则的覆盖存在服务端的数据库里，由这里的页面管理，改完立即生效、不用重启。
   不要把它们加回配置文件（`config.yaml` 里现在只有监听地址、日志、数据库文件的位置），也不要在前端缓存这些配置：每次进页面都向服务端重新取。
-- `npm run dev` 默认把请求代理到 `http://127.0.0.1:8787`，Go 服务换了端口时用环境变量 `SCHNAPPI_BACKEND` 覆盖。
+- `npm run dev` 默认把请求代理到 `http://127.0.0.1:11435`，Go 服务换了端口时用环境变量 `SCHNAPPI_BACKEND` 覆盖。
   本地第一次启动 Go 服务时，终端里会打印一个设置码，用它创建第一个登录账号。
 
 ## 目录结构

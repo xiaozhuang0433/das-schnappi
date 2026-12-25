@@ -50,7 +50,7 @@ type Config struct {
 
 // ServerConfig 是 HTTP 服务自身的配置。
 type ServerConfig struct {
-	// Addr 是监听地址：":8787" 监听全部网卡，"127.0.0.1:8787" 只监听本机。
+	// Addr 是监听地址：":11435" 监听全部网卡，"127.0.0.1:11435" 只监听本机。
 	Addr string `yaml:"addr"`
 }
 
@@ -71,7 +71,7 @@ type DBConfig struct {
 // Default 返回默认配置。
 func Default() Config {
 	return Config{
-		Server: ServerConfig{Addr: ":8787"},
+		Server: ServerConfig{Addr: ":11435"},
 		Log:    LogConfig{Level: "info", Format: FormatText},
 		DB:     DBConfig{Path: DefaultDBPath},
 	}

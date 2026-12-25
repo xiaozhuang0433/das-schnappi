@@ -73,7 +73,7 @@ func TestRunUserSet(t *testing.T) {
 	dir := t.TempDir()
 	// 启动参数文件里不写数据库的位置：数据库落在默认位置，也就是这个文件所在目录下的 data/，和启动网关时一样
 	configPath := filepath.Join(dir, "config.yaml")
-	if err := os.WriteFile(configPath, []byte("server:\n  addr: \":8787\"\n"), 0o600); err != nil {
+	if err := os.WriteFile(configPath, []byte("server:\n  addr: \":11435\"\n"), 0o600); err != nil {
 		t.Fatalf("写启动参数文件: %v", err)
 	}
 	dbPath := filepath.Join(dir, "data", "schnappi.db")

@@ -2,7 +2,7 @@
 #   make all     先构建前端，再编译服务端，得到带最新页面的 bin/schnappi
 #   make build   只编译服务端（把 web/dist 现有的内容编进去，不重新构建前端）
 #   make web     构建前端：类型检查 + 打包到 web/dist
-#   make run     编译并启动服务端（默认监听 :8787）
+#   make run     编译并启动服务端（默认监听 :11435）
 #   make check   格式检查 + go vet + 测试
 #   make image   构建 Docker 镜像（前端在里面重新构建）
 #   make clean   删除本地构建产物 bin/

@@ -9,12 +9,12 @@
 # 优先级从低到高：默认值 < 本文件 < 环境变量（SCHNAPPI_ADDR / SCHNAPPI_LOG_LEVEL / SCHNAPPI_LOG_FORMAT / SCHNAPPI_DB）。
 # 字段名写错会在启动时报错，不会被悄悄忽略。
 #
-# 第一次启动：打开控制台（默认 http://127.0.0.1:8787）创建第一个登录账号，需要设置码，它在网关的启动日志里。
+# 第一次启动：打开控制台（默认 http://127.0.0.1:11435）创建第一个登录账号，需要设置码，它在网关的启动日志里。
 # 进不去控制台时（密码忘了、设置码丢了），在网关所在的机器上执行：schnappi user set -username 账号
 
 server:
-  # HTTP 监听地址：":8787" 监听全部网卡，"127.0.0.1:8787" 只监听本机
-  addr: ":8787"
+  # HTTP 监听地址：":11435" 监听全部网卡，"127.0.0.1:11435" 只监听本机
+  addr: ":11435"
 
 log:
   # 最低输出级别：debug / info / warn / error
@@ -27,5 +27,5 @@ db:
   # （里面有登录密码的哈希）。相对路径按本文件所在的目录算，没有配置文件时按当前工作目录算。
   # 备份、迁移网关的配置就是拷走这一个文件：网关停着的时候直接拷，运行中用 sqlite3 数据库文件 ".backup 备份文件"。
   # 网关跑在容器里时把它放在数据卷上，否则容器删掉，配置就没了：
-  #   docker run -d -p 8787:8787 -v schnappi-data:/app/data das-schnappi
+  #   docker run -d -p 11435:11435 -v schnappi-data:/app/data das-schnappi
   path: data/schnappi.db

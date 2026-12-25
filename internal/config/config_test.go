@@ -40,7 +40,7 @@ func TestLoad_MissingFileIsNotAnError(t *testing.T) {
 	if fromFile {
 		t.Error("配置文件不存在时 fromFile 应为 false")
 	}
-	if cfg.Server.Addr != ":8787" || cfg.DB.Path != DefaultDBPath {
+	if cfg.Server.Addr != ":11435" || cfg.DB.Path != DefaultDBPath {
 		t.Errorf("应得到默认值，实际 addr = %q，db = %q", cfg.Server.Addr, cfg.DB.Path)
 	}
 }
@@ -78,7 +78,7 @@ func TestLoad_EmptyFileKeepsDefaults(t *testing.T) {
 	if !fromFile {
 		t.Error("空文件也是存在的文件，fromFile 应为 true")
 	}
-	if cfg.Server.Addr != ":8787" || cfg.Log.Level != "info" || cfg.Log.Format != FormatText {
+	if cfg.Server.Addr != ":11435" || cfg.Log.Level != "info" || cfg.Log.Format != FormatText {
 		t.Errorf("空文件应得到默认值，实际 %+v", cfg)
 	}
 	// 默认的数据库位置跟着配置文件走：配置在哪个目录，数据就放在哪个目录下面
@@ -234,5 +234,31 @@ func TestSlogLevel(t *testing.T) {
 	}
 	if got := (LogConfig{Level: "nope"}).SlogLevel(); got != slog.LevelInfo {
 		t.Errorf("不合法的级别应回退到 info，实际 %v", got)
+	}
+}
+
+// 仓库里的 config.example.yaml 是给人照着改的：它必须是合法的，写出来的值得是默认值（比如监听端口）。
+// 默认值改了而示例没跟上（或者反过来），这里会报出来。
+func TestExampleConfig_StaysInSyncWithDefaults(t *testing.T) {
+	// 环境变量会覆盖配置文件，这里只看文件本身
+	t.Setenv(EnvAddr, "")
+	t.Setenv(EnvLogLevel, "")
+	t.Setenv(EnvLogFormat, "")
+	t.Setenv(EnvDB, "")
+
+	path := filepath.Join("..", "..", "config.example.yaml")
+	cfg, fromFile, err := Load(path)
+	if err != nil {
+		t.Fatalf("示例配置读不出来: %v", err)
+	}
+	if !fromFile {
+		t.Fatal("没有找到 config.example.yaml")
+	}
+	if want := Default(); cfg.Server != want.Server || cfg.Log != want.Log {
+		t.Errorf("示例配置里写的应是默认值：监听 = %+v，日志 = %+v；默认值是 %+v、%+v", cfg.Server, cfg.Log, want.Server, want.Log)
+	}
+	// 数据库的相对路径按示例文件所在的目录算，也就是仓库根目录下的 data/
+	if want := filepath.Join("..", "..", DefaultDBPath); cfg.DB.Path != want {
+		t.Errorf("示例配置的 db.path = %q，期望 %q", cfg.DB.Path, want)
 	}
 }
