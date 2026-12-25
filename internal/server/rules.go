@@ -105,12 +105,16 @@ type previewMessage struct {
 
 // rulesPreview 是 POST /api/v1/rules/preview 的响应。
 type rulesPreview struct {
-	// Model 是转换时依据的模型名：选得出上游时，是上游那边的模型名。
+	// Model 是转换时依据的模型名：定得下去处时，是上游那边的模型名。
 	Model string `json:"model"`
 	// Family 是模型被认成的家族，认不出时为空。
 	Family string `json:"family"`
-	// Upstream 是这个请求会交给哪个上游；选不出上游时没有这个字段。
+	// Upstream 是这个请求会交给哪个上游；定不下去处时没有这个字段。
 	Upstream string `json:"upstream,omitempty"`
+	// Route 是命中的路由名；没有命中路由时没有这个字段。
+	Route string `json:"route,omitempty"`
+	// RouteTargets 是命中的路由一共有几个目标。试一试只看排在第一位的那个：各个目标可能是不同的模型，用到的规则也不同。
+	RouteTargets int `json:"routeTargets,omitempty"`
 	// Before 与 After 是结构转换前、后的角色序列。
 	Before   string            `json:"before"`
 	After    string            `json:"after"`
@@ -120,6 +124,7 @@ type rulesPreview struct {
 
 // handleRulesPreview 是 POST /api/v1/rules/preview：按 /v1/chat/completions 的请求体做一次结构转换，
 // 返回转换之后的消息和改动说明。不调用上游，选不出上游也能试。
+// 模型名命中路由时按排在第一位的那个目标转换，响应里说明命中的是哪条路由。
 func (s *Server) handleRulesPreview(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRulesPreviewBody))
 	if err != nil {
@@ -149,7 +154,7 @@ func (s *Server) handleRulesPreview(w http.ResponseWriter, r *http.Request) {
 		messages = append(messages, previewMessage{Role: string(m.Role), Content: m.Content})
 	}
 	writeJSON(w, http.StatusOK, rulesPreview{
-		Model: got.Model, Family: got.Family, Upstream: got.Upstream,
+		Model: got.Model, Family: got.Family, Upstream: got.Upstream, Route: got.Route, RouteTargets: got.RouteTargets,
 		Before: got.Before, After: got.After, Messages: messages, Changes: toChanges(got.Changes),
 	})
 }
@@ -158,13 +163,19 @@ func (s *Server) handleRulesPreview(w http.ResponseWriter, r *http.Request) {
 type rulesRecord struct {
 	Time time.Time `json:"time"`
 	// RequestID 和访问日志、X-Request-Id 响应头里的是同一个请求 ID。
-	RequestID string            `json:"requestId"`
-	Model     string            `json:"model"`
-	Family    string            `json:"family"`
-	Upstream  string            `json:"upstream"`
-	Before    string            `json:"before"`
-	After     string            `json:"after"`
-	Changes   []transformChange `json:"changes"`
+	RequestID string `json:"requestId"`
+	// RequestedModel 是调用方请求的模型名；它和 Model 不同时，说明请求经路由转发。
+	RequestedModel string `json:"requestedModel"`
+	Model          string `json:"model"`
+	// Route 是命中的路由名；按模型名直接找上游时为空。
+	Route    string            `json:"route"`
+	Family   string            `json:"family"`
+	Upstream string            `json:"upstream"`
+	Before   string            `json:"before"`
+	After    string            `json:"after"`
+	Changes  []transformChange `json:"changes"`
+	// Error 是这次尝试失败的原因；成功时为空。经路由转发时一次请求有每个试过的目标各一条记录。
+	Error string `json:"error,omitempty"`
 }
 
 // handleRulesRecords 是 GET /api/v1/rules/records：最近的转换记录，最新的在前。
@@ -174,8 +185,9 @@ func (s *Server) handleRulesRecords(w http.ResponseWriter, _ *http.Request) {
 	records := make([]rulesRecord, 0, len(source))
 	for _, rec := range source {
 		records = append(records, rulesRecord{
-			Time: rec.Time, RequestID: rec.RequestID, Model: rec.Model, Family: rec.Family, Upstream: rec.Upstream,
-			Before: rec.Before, After: rec.After, Changes: toChanges(rec.Changes),
+			Time: rec.Time, RequestID: rec.RequestID, RequestedModel: rec.Requested, Model: rec.Model,
+			Route: rec.Route, Family: rec.Family, Upstream: rec.Upstream,
+			Before: rec.Before, After: rec.After, Changes: toChanges(rec.Changes), Error: rec.Error,
 		})
 	}
 	writeJSON(w, http.StatusOK, struct {

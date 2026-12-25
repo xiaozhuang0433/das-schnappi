@@ -214,14 +214,19 @@ func sameOrigin(origin, host string) bool {
 	return err == nil && strings.EqualFold(u.Host, host)
 }
 
-// decodeJSONBody 把 JSON 请求体解析进 v。请求体不是 JSON 请求、不是合法的 JSON 或者超过上限时，
-// 写好错误响应并返回 false。
+// decodeJSONBody 把 JSON 请求体解析进 v，请求体最大 jsonBodyLimit。见 decodeJSONBodyLimit。
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
+	return decodeJSONBodyLimit(w, r, v, jsonBodyLimit)
+}
+
+// decodeJSONBodyLimit 把 JSON 请求体解析进 v，请求体最大 limit 个字节。请求体不是 JSON 请求、不是合法的 JSON
+// （包括带有不认识的字段）或者超过上限时，写好错误响应并返回 false。
+func decodeJSONBodyLimit(w http.ResponseWriter, r *http.Request, v any, limit int64) bool {
 	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
 		writeJSON(w, http.StatusUnsupportedMediaType, errorBody{Message: "请求必须是 JSON（Content-Type: application/json）"})
 		return false
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, jsonBodyLimit))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, limit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		var tooLarge *http.MaxBytesError

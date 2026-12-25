@@ -6,6 +6,7 @@ import LoginPage from '@/pages/LoginPage.vue';
 import ModulePlaceholderPage from '@/pages/ModulePlaceholderPage.vue';
 import NotFoundPage from '@/pages/NotFoundPage.vue';
 import OverviewPage from '@/pages/OverviewPage.vue';
+import RoutesPage from '@/pages/RoutesPage.vue';
 import RulesPage from '@/pages/RulesPage.vue';
 import UpstreamsPage from '@/pages/UpstreamsPage.vue';
 import { ensureSession } from '@/composables/useSession';
@@ -57,6 +58,12 @@ export const router = createRouter({
           name: 'upstreams',
           component: UpstreamsPage,
           meta: { nav: 'upstreams', title: '上游' },
+        },
+        {
+          path: 'routes',
+          name: 'routes',
+          component: RoutesPage,
+          meta: { nav: 'routes', title: '路由' },
         },
         {
           path: 'rules',

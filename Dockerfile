@@ -14,7 +14,7 @@
 #   第一次打开控制台要创建登录账号，需要设置码：docker logs schnappi
 #   进不去控制台时（密码忘了、设置码丢了）重置账号，改完要重启容器：
 #     docker exec -it schnappi schnappi user set -username admin
-#   上游、登录账号、调用密钥、转换规则都在控制台里配置，改完立即生效，不用重启；
+#   上游、路由、登录账号、调用密钥、转换规则都在控制台里配置，改完立即生效，不用重启；
 #   环境变量可覆盖启动参数：SCHNAPPI_ADDR、SCHNAPPI_LOG_LEVEL、SCHNAPPI_LOG_FORMAT、SCHNAPPI_DB
 #   要用配置文件（只有启动参数）时挂载进去并指定路径：
 #     docker run -d -p 11435:11435 -v schnappi-data:/app/data -v ./config.yaml:/app/config.yaml:ro das-schnappi

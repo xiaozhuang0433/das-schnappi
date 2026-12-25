@@ -1,6 +1,6 @@
 // Package settings 是网关运行时的配置：存在数据库里，在控制台或管理接口里改，改完立即生效。
 //
-// 上游、登录账号、调用密钥、转换规则的覆盖都在这里。每一项改动都先写进数据库，再让正在运行的各部分换上新的配置，
+// 上游、路由、登录账号、调用密钥、转换规则的覆盖都在这里。每一项改动都先写进数据库，再让正在运行的各部分换上新的配置，
 // 所以不用重启。监听地址、日志、数据库文件的位置不在这里，它们是启动参数，见 internal/config。
 //
 // 这里只管「改了让它生效」。取值合不合法由各个部分自己判断（internal/upstream、internal/auth、internal/transform），
@@ -21,6 +21,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
@@ -62,6 +63,7 @@ type Service struct {
 	store     *store.Store
 	logger    *slog.Logger
 	upstreams *upstream.Manager
+	routes    *routing.Table
 	users     *auth.Manager
 	keys      *auth.Keys
 	transform *transform.Transformer
@@ -80,6 +82,7 @@ func Open(st *store.Store, logger *slog.Logger) (*Service, error) {
 	s := &Service{store: st, logger: logger, cost: bcrypt.DefaultCost}
 	// 先各建一个空的，这些构造不会出错
 	s.upstreams = &upstream.Manager{}
+	s.routes, _ = routing.New(nil)
 	s.users, _ = auth.New(nil)
 	s.keys, _ = auth.NewKeys(nil)
 	s.transform, _ = transform.New(transform.Config{})
@@ -100,6 +103,17 @@ func Open(st *store.Store, logger *slog.Logger) (*Service, error) {
 
 // Upstreams 是全部上游。
 func (s *Service) Upstreams() *upstream.Manager { return s.upstreams }
+
+// Routes 是全部路由（调用方使用的模型名 → 上游模型）。转发的请求按它选上游；在这里改完立即生效。
+func (s *Service) Routes() *routing.Table { return s.routes }
+
+// RouteList 返回全部路由，按添加的先后，带上创建和最后一次修改的时间。
+func (s *Service) RouteList() ([]store.Route, error) {
+	if s.store == nil {
+		return []store.Route{}, nil
+	}
+	return s.store.Routes()
+}
 
 // Users 是全部登录账号和它们的会话。
 func (s *Service) Users() *auth.Manager { return s.users }
@@ -186,14 +200,90 @@ func (s *Service) UpdateUpstream(id string, in UpstreamInput, actor string) (sto
 	return out, err
 }
 
-// DeleteUpstream 删除一个上游。
+// DeleteUpstream 删除一个上游。还有路由指向它时不能删：删掉之后这些路由就成了悬空的，请求发过去只会失败。
+// 要先删掉这些路由，或者把它们的目标改到别的上游上。
 func (s *Service) DeleteUpstream(id, actor string) error {
 	if _, exists := s.upstreams.Get(id); !exists {
 		return missing("上游")
 	}
 	return s.change(actor, "删除上游 "+id, func() error {
+		if used := s.routes.Using(id); len(used) > 0 {
+			return &Error{
+				Status:  http.StatusConflict,
+				Message: fmt.Sprintf("上游 %s 还被 %d 条路由使用（%s）：先删掉这些路由，或者把它们的目标改到别的上游上", id, len(used), strings.Join(used, "、")),
+			}
+		}
 		return s.store.DeleteUpstream(id)
 	})
+}
+
+// ---- 路由 ----
+
+// AddRoute 添加一条路由：调用方用 in.Name 请求时，交给 in.Targets 里的某个上游模型。添加之后马上生效。
+func (s *Service) AddRoute(in routing.Route, actor string) (store.Route, error) {
+	r := routing.Normalize(in)
+	if err := routing.Validate(r); err != nil {
+		return store.Route{}, bad("路由不合适: %v", err)
+	}
+	if _, exists := s.routes.Lookup(r.Name); exists {
+		return store.Route{}, conflict("路由 %q 已经存在", r.Name)
+	}
+	var out store.Route
+	err := s.change(actor, "新增路由 "+r.Name, func() error {
+		if err := s.checkRouteUpstreams([]routing.Route{r}); err != nil {
+			return err
+		}
+		rec, err := s.store.InsertRoute(r)
+		out = rec
+		if errors.Is(err, store.ErrConflict) {
+			return conflict("路由 %q 已经存在", r.Name)
+		}
+		return err
+	})
+	return out, err
+}
+
+// UpdateRoute 改一条路由的目标。名字是它的标识，不能改。
+func (s *Service) UpdateRoute(name string, targets []routing.Target, actor string) (store.Route, error) {
+	if _, exists := s.routes.Lookup(name); !exists {
+		return store.Route{}, missing("路由")
+	}
+	r := routing.Normalize(routing.Route{Name: name, Targets: targets})
+	if err := routing.Validate(r); err != nil {
+		return store.Route{}, bad("路由不合适: %v", err)
+	}
+	var out store.Route
+	err := s.change(actor, "修改路由 "+name, func() error {
+		if err := s.checkRouteUpstreams([]routing.Route{r}); err != nil {
+			return err
+		}
+		rec, err := s.store.UpdateRoute(r)
+		out = rec
+		return err
+	})
+	return out, err
+}
+
+// DeleteRoute 删除一条路由。之后用这个模型名来的请求，按没有路由的办法找上游。
+func (s *Service) DeleteRoute(name, actor string) error {
+	if _, exists := s.routes.Lookup(name); !exists {
+		return missing("路由")
+	}
+	return s.change(actor, "删除路由 "+name, func() error {
+		return s.store.DeleteRoute(name)
+	})
+}
+
+// checkRouteUpstreams 检查这些路由的每个目标都指向现有的上游。调用的一方必须已经拿着 s.mu（上游和路由都在它底下改）。
+func (s *Service) checkRouteUpstreams(routes []routing.Route) error {
+	err := routing.CheckUpstreams(routes, func(id string) bool {
+		_, ok := s.upstreams.Get(id)
+		return ok
+	})
+	if err != nil {
+		return bad("%v", err)
+	}
+	return nil
 }
 
 // ---- 登录账号 ----
@@ -565,8 +655,31 @@ func (s *Service) reload() error {
 		return s.stored("读取转换规则", err)
 	}
 
+	routeRecords, err := s.store.Routes()
+	if err != nil {
+		return s.stored("读取路由", err)
+	}
+	routes := make([]routing.Route, 0, len(routeRecords))
+	for _, r := range routeRecords {
+		routes = append(routes, r.Route)
+	}
+	// 路由和上游对着检查要赶在换之前：换了一半才发现有问题，运行的就成了半新半旧的一组
+	if err := routing.CheckUpstreams(routes, func(id string) bool {
+		for _, u := range ups {
+			if u.ID == id {
+				return true
+			}
+		}
+		return false
+	}); err != nil {
+		return fmt.Errorf("路由: %w", err)
+	}
+
 	if err := s.upstreams.Replace(ups); err != nil {
 		return fmt.Errorf("上游: %w", err)
+	}
+	if err := s.routes.Replace(routes); err != nil {
+		return fmt.Errorf("路由: %w", err)
 	}
 	if err := s.users.ReplaceUsers(users); err != nil {
 		return fmt.Errorf("账号: %w", err)

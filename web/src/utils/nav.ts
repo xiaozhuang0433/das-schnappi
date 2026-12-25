@@ -33,8 +33,7 @@ export const TOP_NAV: NavItem[] = [
     label: '路由',
     to: '/routes',
     icon: 'route',
-    pending: true,
-    description: '把调用方使用的模型名指向上游模型，并设置负载均衡与故障转移。',
+    description: '给调用方一个固定的模型名，把它指到上游那边的模型上；多个目标按权重分担请求，出了问题换下一个。',
   },
   {
     key: 'rules',

@@ -17,6 +17,7 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
 	"github.com/xiaozhuang0433/das-schnappi/internal/store"
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
 // 在控制台里管理配置的接口：登录账号、调用密钥、上游、转换规则的覆盖。
@@ -237,7 +238,7 @@ func TestSetup_LocksOutGuessing(t *testing.T) {
 func TestManagement_WithoutDatabase(t *testing.T) {
 	h := newServer(newDiscardLogger()).Handler()
 
-	for _, target := range []string{upstreamsPath, usersPath, apiKeysPath} {
+	for _, target := range []string{upstreamsPath, routesPath, usersPath, apiKeysPath} {
 		if rec := get(t, h, target); rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != "[]" {
 			t.Errorf("没有数据库时 %s 应返回空数组，实际 %d %s", target, rec.Code, rec.Body)
 		}
@@ -246,25 +247,33 @@ func TestManagement_WithoutDatabase(t *testing.T) {
 	wantError(t, postJSON(t, h, upstreamsPath, upstreamBody("a", "a", "http://127.0.0.1:11434"), nil), http.StatusServiceUnavailable, "没有打开数据库")
 	wantError(t, postJSON(t, h, apiKeysPath, `{"name":"a"}`, nil), http.StatusServiceUnavailable, "没有打开数据库")
 	wantError(t, put(t, h, rulesPath+"/system-first", `{"disabled":true}`, nil), http.StatusServiceUnavailable, "没有打开数据库")
+	wantError(t, postJSON(t, h, routesPath, addRouteBody("chat", "a"), nil), http.StatusServiceUnavailable, "没有打开数据库")
 }
 
 // 数据库出了问题（这里直接把它关掉）：管理接口回 500，出错的细节只进日志，不透给调用方。
 func TestManagement_DatabaseFailure(t *testing.T) {
 	var logs bytes.Buffer
 	var opened *store.Store
-	h := handlerWith(t, func(st *store.Store) { opened = st }, &logs)
+	h := handlerWith(t, func(st *store.Store) {
+		opened = st
+		// 路由的目标要先指向一个有的上游，才会走到写数据库那一步
+		if _, err := st.InsertUpstream(upstream.Upstream{ID: "a", Type: upstream.TypeOllama, BaseURL: "http://127.0.0.1:11434"}); err != nil {
+			t.Fatalf("放入上游: %v", err)
+		}
+	}, &logs)
 	if opened == nil {
 		t.Fatal("没拿到数据库")
 	}
 	_ = opened.Close()
 
-	for _, target := range []string{upstreamsPath, usersPath, apiKeysPath} {
+	for _, target := range []string{upstreamsPath, routesPath, usersPath, apiKeysPath} {
 		rec := get(t, h, target)
 		wantStatus(t, rec, http.StatusInternalServerError)
 		lacksDetails(t, target, rec)
 	}
 	for _, tt := range []struct{ method, target, body string }{
-		{http.MethodPost, upstreamsPath, upstreamBody("a", "a", "http://127.0.0.1:11434")},
+		{http.MethodPost, upstreamsPath, upstreamBody("b", "b", "http://127.0.0.1:11434")},
+		{http.MethodPost, routesPath, addRouteBody("chat", "a")},
 		{http.MethodPost, apiKeysPath, `{"name":"a"}`},
 		{http.MethodPut, rulesPath + "/system-first", `{"disabled":true}`},
 	} {
@@ -306,6 +315,9 @@ func TestManagement_RequiresLogin(t *testing.T) {
 		{http.MethodDelete, usersPath + "/alice", ""},
 		{http.MethodPost, apiKeysPath, `{"name":"laptop"}`},
 		{http.MethodDelete, apiKeysPath + "/1", ""},
+		{http.MethodPost, routesPath, addRouteBody("chat", "fake-ollama")},
+		{http.MethodPut, routesPath + "/chat", `{"targets":[{"upstream":"fake-ollama"}]}`},
+		{http.MethodDelete, routesPath + "/chat", ""},
 		{http.MethodPut, rulesPath + "/system-first", `{"disabled":true}`},
 		{http.MethodPut, rulesPath + "/families/qwen", `{"models":["acme*"]}`},
 	}
@@ -315,7 +327,7 @@ func TestManagement_RequiresLogin(t *testing.T) {
 		// 登录了，但请求是从别的站点发起的
 		wantStatus(t, send(t, h, w.method, w.target, w.body, withHeaders(headers, map[string]string{"Origin": "http://evil.example.net", "Content-Type": "application/json"})), http.StatusForbidden)
 	}
-	for _, target := range []string{usersPath, apiKeysPath, upstreamsPath, rulesPath} {
+	for _, target := range []string{usersPath, apiKeysPath, upstreamsPath, routesPath, routesPath + "/lookup?model=chat", rulesPath} {
 		wantStatus(t, get(t, h, target), http.StatusUnauthorized)
 	}
 	// 一项都没改成

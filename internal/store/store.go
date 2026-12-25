@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 	// 纯 Go 实现的 SQLite 驱动，不需要 cgo；引入它就把驱动登记上了
@@ -137,6 +138,16 @@ var migrations = [][]string{
 		`CREATE TABLE settings (
 			key   TEXT PRIMARY KEY,
 			value TEXT NOT NULL
+		)`,
+	},
+	// 路由。目标是一个 JSON 数组（[{upstream, model, weight}]）：一条路由的目标总是一起读、一起写，单独拆成一张表没有好处
+	{
+		`CREATE TABLE routes (
+			name       TEXT PRIMARY KEY,
+			targets    TEXT NOT NULL,
+			position   INTEGER NOT NULL,
+			created_at TEXT NOT NULL,
+			updated_at TEXT NOT NULL
 		)`,
 	},
 }
@@ -419,6 +430,100 @@ func (s *Store) DeleteAPIKey(id int64) error {
 	return s.inTx(func(tx *sql.Tx) error {
 		return deleted(tx, `DELETE FROM api_keys WHERE id = ?`, id)
 	})
+}
+
+// ---- 路由 ----
+
+// Route 是数据库里的一条路由：它的定义，加上什么时候创建、最后一次修改。
+type Route struct {
+	routing.Route
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// Routes 返回全部路由，按添加的先后排列。
+func (s *Store) Routes() ([]Route, error) {
+	rows, err := s.db.Query(`SELECT name, targets, created_at, updated_at FROM routes ORDER BY position, rowid`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	list := []Route{}
+	for rows.Next() {
+		var r Route
+		var targets, created, updated string
+		if err := rows.Scan(&r.Name, &targets, &created, &updated); err != nil {
+			return nil, err
+		}
+		// 读不出来的内容当作错误交回去，不按「没有目标」算
+		if err := json.Unmarshal([]byte(targets), &r.Targets); err != nil {
+			return nil, fmt.Errorf("路由 %s 的目标 %q 读不出来", r.Name, targets)
+		}
+		if r.CreatedAt, r.UpdatedAt, err = parseTimes(created, updated); err != nil {
+			return nil, err
+		}
+		list = append(list, r)
+	}
+	return list, rows.Err()
+}
+
+// InsertRoute 新增一条路由，排在最后。
+func (s *Store) InsertRoute(r routing.Route) (Route, error) {
+	var out Route
+	now := time.Now().UTC()
+	err := s.inTx(func(tx *sql.Tx) error {
+		var next sql.NullInt64
+		if err := tx.QueryRow(`SELECT MAX(position) + 1 FROM routes`).Scan(&next); err != nil {
+			return err
+		}
+		position := 1
+		if next.Valid {
+			position = int(next.Int64)
+		}
+		if _, err := tx.Exec(`INSERT INTO routes (name, targets, position, created_at, updated_at) VALUES (?, ?, ?, ?, ?)`,
+			r.Name, encodeTargets(r.Targets), position, now.Format(time.RFC3339Nano), now.Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		out = Route{Route: r, CreatedAt: now, UpdatedAt: now}
+		return nil
+	})
+	return out, err
+}
+
+// UpdateRoute 改一条路由的目标。名字是它的标识，不能改。
+func (s *Store) UpdateRoute(r routing.Route) (Route, error) {
+	var out Route
+	now := time.Now().UTC()
+	err := s.inTx(func(tx *sql.Tx) error {
+		var created string
+		if err := tx.QueryRow(`UPDATE routes SET targets = ?, updated_at = ? WHERE name = ?
+			RETURNING created_at`, encodeTargets(r.Targets), now.Format(time.RFC3339Nano), r.Name).Scan(&created); err != nil {
+			return err
+		}
+		createdAt, err := time.Parse(time.RFC3339Nano, created)
+		if err != nil {
+			return err
+		}
+		out = Route{Route: r, CreatedAt: createdAt, UpdatedAt: now}
+		return nil
+	})
+	return out, err
+}
+
+// DeleteRoute 删除一条路由。
+func (s *Store) DeleteRoute(name string) error {
+	return s.inTx(func(tx *sql.Tx) error {
+		return deleted(tx, `DELETE FROM routes WHERE name = ?`, name)
+	})
+}
+
+// encodeTargets 把一条路由的目标存成 JSON；空的目标列表也存成 []。
+func encodeTargets(targets []routing.Target) string {
+	if targets == nil {
+		targets = []routing.Target{}
+	}
+	data, _ := json.Marshal(targets)
+	return string(data)
 }
 
 // ---- 转换规则的覆盖 ----

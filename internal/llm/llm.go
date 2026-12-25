@@ -4,6 +4,8 @@
 // 入口有 N 种协议、上游有 M 种时，只需要 N + M 套编解码，而不是 N × M 套两两转换。
 package llm
 
+import "slices"
+
 // Role 是消息的角色。各入口协议的角色在这里归一。
 type Role string
 
@@ -58,6 +60,15 @@ type ChatRequest struct {
 	Stream bool
 	// IncludeUsage 表示流式请求要在最后附带 token 用量。
 	IncludeUsage bool
+}
+
+// Clone 返回一份内容相同的副本。消息列表和停止词是新的一份：之后的结构转换会就地修改请求，
+// 改副本不会动到原来那份。采样参数的取值不会被修改，指针照旧共用。
+func (r *ChatRequest) Clone() *ChatRequest {
+	out := *r
+	out.Messages = slices.Clone(r.Messages)
+	out.Stop = slices.Clone(r.Stop)
+	return &out
 }
 
 // ChatResponse 是一次完整的对话响应。

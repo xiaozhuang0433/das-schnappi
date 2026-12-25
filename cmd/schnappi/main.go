@@ -115,7 +115,8 @@ func run(args []string) error {
 // reportConfig 在启动时说明运行时配置的概况：从哪里读的、有什么、还缺什么。
 func reportConfig(logger *slog.Logger, st *store.Store, sv *settings.Service) {
 	logger.Info("已从数据库加载配置", "path", st.Path(),
-		"upstreams", len(sv.Upstreams().List()), "accounts", len(sv.Users().Usernames()), "apiKeys", sv.Keys().Count())
+		"upstreams", len(sv.Upstreams().List()), "routes", sv.Routes().Count(),
+		"accounts", len(sv.Users().Usernames()), "apiKeys", sv.Keys().Count())
 	// 没有任何账号时控制台不需要登录。创建第一个账号要设置码，它只写在这里：看得到启动日志的人才拿得到
 	if sv.NeedsSetup() {
 		level := setupCodeLevel(logger)

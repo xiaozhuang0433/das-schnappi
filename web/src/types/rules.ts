@@ -70,6 +70,10 @@ export interface TransformPreview {
   family: string;
   /** 这个请求会交给哪个上游；选不出上游时没有这个字段 */
   upstream?: string;
+  /** 命中的路由名；没有命中路由时没有这个字段 */
+  route?: string;
+  /** 命中的路由一共有几个目标。试一试只按排在第一位的那个目标转换 */
+  routeTargets?: number;
   /** 结构转换前、后的角色序列，如 "user, system, user" */
   before: string;
   after: string;
@@ -84,10 +88,17 @@ export interface TransformRecord {
   time: string;
   /** 和访问日志、X-Request-Id 响应头里的是同一个请求 ID */
   requestId: string;
+  /** 调用方请求的模型名；它和 model 不同时，说明请求经路由转发 */
+  requestedModel: string;
+  /** 这次请求在上游那边使用的模型名 */
   model: string;
+  /** 命中的路由名；按模型名直接找上游时是空串 */
+  route: string;
   family: string;
   upstream: string;
   before: string;
   after: string;
   changes: TransformChange[];
+  /** 这次尝试失败的原因；成功时没有这个字段 */
+  error?: string;
 }

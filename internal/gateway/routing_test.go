@@ -1,0 +1,876 @@
+package gateway
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math/rand/v2"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
+	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
+)
+
+// ---- 测试用的假上游 ----
+
+// chatSeen 是假服务收到的一个对话请求：只记结构，够判断请求交给了谁、按哪个模型转换过。
+type chatSeen struct {
+	Model  string
+	Roles  string
+	Stream bool
+}
+
+// fakeChat 是一个假的 Ollama 服务：/api/chat 交给 act 应答（没设 act 时正常回答），并记下收到的每个请求；
+// /api/tags 报出 models 里的模型名。
+type fakeChat struct {
+	srv    *httptest.Server
+	models []string
+	act    func(w http.ResponseWriter, r *http.Request, req chatSeen)
+
+	mu  sync.Mutex
+	got []chatSeen
+}
+
+func newFakeChat(t *testing.T, act func(w http.ResponseWriter, r *http.Request, req chatSeen), models ...string) *fakeChat {
+	t.Helper()
+	f := &fakeChat{act: act, models: models}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.serve))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeChat) serve(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path == "/api/tags" {
+		var b strings.Builder
+		b.WriteString(`{"models":[`)
+		for i, m := range f.models {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			fmt.Fprintf(&b, `{"model":%q,"details":{"family":"test"}}`, m)
+		}
+		b.WriteString(`]}`)
+		_, _ = w.Write([]byte(b.String()))
+		return
+	}
+	if r.URL.Path != "/api/chat" {
+		http.NotFound(w, r)
+		return
+	}
+	var body struct {
+		Model    string `json:"model"`
+		Messages []struct {
+			Role string `json:"role"`
+		} `json:"messages"`
+		Stream bool `json:"stream"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "请求体不是 JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	roles := make([]string, 0, len(body.Messages))
+	for _, m := range body.Messages {
+		roles = append(roles, m.Role)
+	}
+	seen := chatSeen{Model: body.Model, Roles: strings.Join(roles, ", "), Stream: body.Stream}
+	f.mu.Lock()
+	f.got = append(f.got, seen)
+	f.mu.Unlock()
+	if f.act != nil {
+		f.act(w, r, seen)
+		return
+	}
+	chatReply(w, seen.Stream, "好的")
+}
+
+// requests 返回收到的对话请求。
+func (f *fakeChat) requests() []chatSeen {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]chatSeen(nil), f.got...)
+}
+
+func (f *fakeChat) upstream(id string) upstream.Upstream {
+	return upstream.Upstream{ID: id, Type: upstream.TypeOllama, BaseURL: f.srv.URL}
+}
+
+// chatReply 按 Ollama 的格式回答一段话：非流式是一个完整的应答，流式是两个分片。
+func chatReply(w http.ResponseWriter, stream bool, text string) {
+	w.Header().Set("Content-Type", "application/json")
+	if !stream {
+		fmt.Fprintf(w, `{"message":{"role":"assistant","content":%q},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":2}`, text)
+		return
+	}
+	fmt.Fprintf(w, `{"message":{"role":"assistant","content":%q},"done":false}`+"\n", text)
+	fmt.Fprint(w, `{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":3,"eval_count":2}`+"\n")
+}
+
+// failWith 让上游以某个状态码报错，应答体按 Ollama 的格式。
+func failWith(status int, message string) func(http.ResponseWriter, *http.Request, chatSeen) {
+	return func(w http.ResponseWriter, _ *http.Request, _ chatSeen) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `{"error":%q}`, message)
+	}
+}
+
+// target 是写一个目标的简写。
+func target(upstream, model string, weight int) routing.Target {
+	return routing.Target{Upstream: upstream, Model: model, Weight: weight}
+}
+
+// newRouted 建一个带路由的转发服务。draw 用来控制抽签（nil 时有权重的目标按原来的先后）。
+func newRouted(t *testing.T, draw func(n int) int, ups []upstream.Upstream, routes ...routing.Route) *Service {
+	t.Helper()
+	m, err := upstream.NewManager(ups)
+	if err != nil {
+		t.Fatalf("上游配置: %v", err)
+	}
+	table, err := routing.New(routes)
+	if err != nil {
+		t.Fatalf("路由: %v", err)
+	}
+	s := New(m, table, nil)
+	s.draw = draw
+	return s
+}
+
+// chatOutput 收下一次转发交给调用方的全部输出。
+type chatOutput struct {
+	calls  []*Call
+	deltas string
+}
+
+func (o *chatOutput) emit(call *Call, ev llm.StreamEvent) error {
+	o.calls = append(o.calls, call)
+	o.deltas += ev.Delta
+	return nil
+}
+
+func hitsOf(s *Service, rule string) int64 {
+	for _, r := range s.Rules() {
+		if r.ID == rule {
+			return r.Hits
+		}
+	}
+	return -1
+}
+
+// ---- 命中路由 ----
+
+// 模型名命中路由时交给路由的目标：上游按目标里写的那个选，模型名换成上游那边的。
+// 调用方的请求不被修改，转换记录里记下请求的名字和命中的路由。
+func TestChat_RouteAliasesModel(t *testing.T) {
+	a := newFakeChat(t, nil)
+	b := newFakeChat(t, nil)
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("b", "gemma3:4b", 1)}})
+	req := &llm.ChatRequest{Model: "chat", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "你好"},
+		{Role: llm.RoleSystem, Content: "指令"},
+	}}
+	var out chatOutput
+
+	call, err := s.Chat(context.Background(), req, "REQ-R", out.emit)
+
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	// 两个上游都没有叫 chat 的模型：请求能成功，说明走的是路由，交给了 b
+	if call.Target.Upstream.ID != "b" || call.Target.Model != "gemma3:4b" {
+		t.Errorf("应交给路由的目标（b 上的 gemma3:4b），实际 %+v", call.Target)
+	}
+	if got := b.requests(); len(got) != 1 || got[0].Model != "gemma3:4b" {
+		t.Errorf("上游 b 应收到一个模型名为 gemma3:4b 的请求，实际 %+v", got)
+	}
+	if got := a.requests(); len(got) != 0 {
+		t.Errorf("不应请求上游 a，实际收到 %d 个", len(got))
+	}
+	// 按目标那边的模型转换：gemma 要求 system 在最前面
+	if got := b.requests()[0]; got.Roles != "system, user" {
+		t.Errorf("应按上游那边的模型做结构转换，实际发出去的角色序列是 %q", got.Roles)
+	}
+	// 调用方的请求原样不动
+	if req.Model != "chat" || req.Messages[0].Role != llm.RoleUser || len(out.calls) != 1 || out.calls[0] != call || out.deltas != "好的" {
+		t.Errorf("调用方的请求不应被修改，输出应说明来自哪一次调用: model=%q 角色[0]=%s 调用 %d 次 输出 %q", req.Model, req.Messages[0].Role, len(out.calls), out.deltas)
+	}
+
+	records := s.Records()
+	if len(records) != 1 {
+		t.Fatalf("应记下 1 条转换记录，实际 %d", len(records))
+	}
+	if rec := records[0]; rec.RequestID != "REQ-R" || rec.Requested != "chat" || rec.Model != "gemma3:4b" || rec.Route != "chat" ||
+		rec.Upstream != "b" || rec.Family != "gemma" || rec.Error != "" {
+		t.Errorf("转换记录不符合预期: %+v", rec)
+	}
+}
+
+// 上游里有一个和路由同名的模型时，请求这个名字走的是路由。
+func TestChat_RouteWinsOverSameNamedModel(t *testing.T) {
+	a := newFakeChat(t, nil, "x")
+	b := newFakeChat(t, nil, "x")
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "x", Targets: []routing.Target{target("b", "", 1)}})
+	ctx := context.Background()
+	messages := []llm.Message{{Role: llm.RoleUser, Content: "你好"}}
+
+	call, err := s.Chat(ctx, &llm.ChatRequest{Model: "x", Messages: messages}, "", (&chatOutput{}).emit)
+
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	// 目标没写上游模型名：按路由名去要这个模型
+	if call.Target.Upstream.ID != "b" || call.Target.Model != "x" {
+		t.Errorf("应交给路由的目标 b，模型名沿用路由名，实际 %+v", call.Target)
+	}
+	if len(a.requests()) != 0 || len(b.requests()) != 1 {
+		t.Errorf("只应请求上游 b，实际 a=%d 个 b=%d 个", len(a.requests()), len(b.requests()))
+	}
+
+	prepared, err := s.Prepare(ctx, &llm.ChatRequest{Model: "x", Messages: messages}, "")
+	if err != nil {
+		t.Fatalf("Prepare() 报错: %v", err)
+	}
+	if prepared.Target.Upstream.ID != "b" {
+		t.Errorf("Prepare() 也应按路由选目标，实际 %+v", prepared.Target)
+	}
+}
+
+// 没有命中路由的模型名，按原来的办法直接找上游；直接找出来的那一个失败了也不换别的上游。
+func TestChat_UnroutedNameResolvesDirectly(t *testing.T) {
+	a := newFakeChat(t, failWith(http.StatusNotFound, "模型不在"), "a-model", "shared")
+	b := newFakeChat(t, nil, "b-model", "shared")
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "alias", Targets: []routing.Target{target("b", "b-model", 1)}})
+	ctx := context.Background()
+
+	_, err := s.Chat(ctx, &llm.ChatRequest{Model: "shared", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+	// 重名的模型归配置里靠前的上游 a；a 找不到模型时不会改去请求 b（b 也有 shared）。要让它们互为备份，得建一条路由
+	wantError(t, err, http.StatusNotFound, "model_not_found")
+	if len(a.requests()) != 1 || len(b.requests()) != 0 {
+		t.Errorf("应只请求上游 a，实际 a=%d 个 b=%d 个", len(a.requests()), len(b.requests()))
+	}
+	if rec := s.Records()[0]; rec.Route != "" || rec.Requested != "shared" {
+		t.Errorf("直接找上游的请求不应记路由名，实际 %+v", rec)
+	}
+}
+
+// 有权重的目标按权重抽签排先后：抽到哪个先试哪个。备用的（权重为 0）排在最后。
+func TestChat_WeightedOrder(t *testing.T) {
+	tests := []struct {
+		name  string
+		draw  func(n int) int
+		first string
+	}{
+		{"不抽签时按原来的先后", nil, "a"},
+		{"每次抽到最小的数", func(n int) int { return 0 }, "a"},
+		{"每次抽到中间的数", func(n int) int { return 1 }, "b"},
+		{"每次抽到最大的数", func(n int) int { return n - 1 }, "c"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fakes := map[string]*fakeChat{
+				"a": newFakeChat(t, nil), "b": newFakeChat(t, nil), "c": newFakeChat(t, nil), "spare": newFakeChat(t, nil),
+			}
+			ups := []upstream.Upstream{fakes["spare"].upstream("spare"), fakes["a"].upstream("a"), fakes["b"].upstream("b"), fakes["c"].upstream("c")}
+			// 备用目标写在最前面，也不该轮到它先上
+			s := newRouted(t, tt.draw, ups, routing.Route{Name: "chat", Targets: []routing.Target{
+				target("spare", "", 0), target("a", "", 1), target("b", "", 1), target("c", "", 2),
+			}})
+
+			call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+			if err != nil {
+				t.Fatalf("Chat() 报错: %v", err)
+			}
+			if call.Target.Upstream.ID != tt.first {
+				t.Errorf("应先试 %s，实际 %+v", tt.first, call.Target)
+			}
+			// 成功了就不再试别的目标
+			for id, f := range fakes {
+				want := 0
+				if id == tt.first {
+					want = 1
+				}
+				if len(f.requests()) != want {
+					t.Errorf("上游 %s 应收到 %d 个请求，实际 %d 个", id, want, len(f.requests()))
+				}
+			}
+		})
+	}
+}
+
+// 正式环境里的抽签用的是随机数：抽得多了，先试哪个目标的比例应当贴近权重。
+func TestChat_DefaultDrawFollowsWeights(t *testing.T) {
+	fakes := map[string]*fakeChat{"a": newFakeChat(t, nil), "b": newFakeChat(t, nil), "c": newFakeChat(t, nil)}
+	// 和正式环境一样用随机数抽签
+	s := newRouted(t, rand.IntN, []upstream.Upstream{fakes["a"].upstream("a"), fakes["b"].upstream("b"), fakes["c"].upstream("c")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 2), target("b", "", 1), target("c", "", 0)}})
+	ctx := context.Background()
+
+	const total = 6000
+	first := map[string]int{}
+	for i := 0; i < total; i++ {
+		p, err := s.plan(ctx, "chat", s.draw)
+		if err != nil {
+			t.Fatalf("plan() 报错: %v", err)
+		}
+		first[p.targets[0].Upstream.ID]++
+	}
+
+	// 权重是 2 : 1，6000 次里 a 排在第一位的次数应在 4000 上下（标准差约 37）；备用的 c 永远排在有权重的之后
+	if first["a"] < 3850 || first["a"] > 4150 || first["c"] != 0 || first["a"]+first["b"] != total {
+		t.Errorf("先试各个目标的次数不符合权重 2 : 1: %v（共 %d 次）", first, total)
+	}
+}
+
+// 很多请求同时来：每个请求各抽各的签，各自记各的转换记录，互不干扰。
+func TestChat_Concurrent(t *testing.T) {
+	fakes := map[string]*fakeChat{"a": newFakeChat(t, failWith(http.StatusInternalServerError, "boom")), "b": newFakeChat(t, nil), "c": newFakeChat(t, nil)}
+	s := newRouted(t, rand.IntN, []upstream.Upstream{fakes["a"].upstream("a"), fakes["b"].upstream("b"), fakes["c"].upstream("c")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1), target("c", "", 1), target("c", "backup-model", 0)}})
+	// 记录留得够多，检查的时候这一笔的记录还没被挤掉
+	s.records = transform.NewRecords(100000)
+	ctx := context.Background()
+
+	const workers, each = 16, 25
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	recordCounts := map[string]int{}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func(w int) {
+			defer wg.Done()
+			for i := 0; i < each; i++ {
+				trace := fmt.Sprintf("REQ-%d-%d", w, i)
+				var seen *Call
+				var err error
+				var call *Call
+				call, err = s.Chat(ctx, &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, trace, func(c *Call, _ llm.StreamEvent) error {
+					seen = c
+					return nil
+				})
+				if err != nil || call.Target.Upstream.ID == "a" {
+					t.Errorf("请求 %s 没有换到别的目标: call=%+v err=%v", trace, call.Target, err)
+					continue
+				}
+				// emit 拿到的就是返回的那一次调用
+				if seen != call {
+					t.Errorf("请求 %s：emit 拿到的调用和返回的不是同一个", trace)
+				}
+				// a 一定会失败。它排在第一位时这次请求有两条记录（a 失败、另一个成功），否则只有成功的那一条
+				var mine []transform.Record
+				for _, rec := range s.Records() {
+					if rec.RequestID == trace {
+						mine = append(mine, rec)
+					}
+				}
+				if len(mine) < 1 || len(mine) > 2 {
+					t.Errorf("请求 %s 应有 1 或 2 条记录，实际 %d 条", trace, len(mine))
+				}
+				for _, rec := range mine {
+					if failed := rec.Upstream == "a"; failed != (rec.Error != "") {
+						t.Errorf("请求 %s 的记录不对：上游 %s 的失败原因 %q", trace, rec.Upstream, rec.Error)
+					}
+				}
+				mu.Lock()
+				recordCounts[trace] = len(mine)
+				mu.Unlock()
+			}
+		}(w)
+	}
+	wg.Wait()
+
+	// 一笔一条都没丢：记录的总数等于各笔的和
+	total := 0
+	for _, n := range recordCounts {
+		total += n
+	}
+	if got := len(s.Records()); got != total || len(recordCounts) != workers*each {
+		t.Errorf("应有 %d 条记录（%d 个请求），实际 %d 条（%d 个请求）", total, workers*each, got, len(recordCounts))
+	}
+}
+
+// ---- 故障转移 ----
+
+// 排在前面的目标在开工之前失败时，换下一个目标：连不上、返回了错误、应答的格式不对都算。
+func TestChat_Failover(t *testing.T) {
+	// 流刚开始就报错：状态码是 200，错误在第一个分片里
+	errorInStream := func(w http.ResponseWriter, _ *http.Request, req chatSeen) {
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		if req.Stream {
+			fmt.Fprint(w, `{"error":"模型加载失败"}`+"\n")
+			return
+		}
+		fmt.Fprint(w, `{"error":"模型加载失败"}`)
+	}
+	garbage := func(w http.ResponseWriter, _ *http.Request, _ chatSeen) {
+		_, _ = w.Write([]byte("<html>502 Bad Gateway</html>"))
+	}
+	tests := []struct {
+		name string
+		act  func(w http.ResponseWriter, r *http.Request, req chatSeen)
+		// aUnreached 表示上游 a 根本没收到请求（连不上）。
+		aUnreached bool
+	}{
+		{"上游找不到模型", failWith(http.StatusNotFound, "model 'chat' not found"), false},
+		{"上游返回 400", failWith(http.StatusBadRequest, "invalid prompt"), false},
+		{"上游内部错误", failWith(http.StatusInternalServerError, "boom"), false},
+		{"上游不让访问", failWith(http.StatusForbidden, "forbidden"), false},
+		{"应答的格式不对", garbage, false},
+		{"流刚开始就报错", errorInStream, false},
+		{"连不上", nil, true},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			name := tt.name
+			if stream {
+				name += "（流式请求）"
+			}
+			t.Run(name, func(t *testing.T) {
+				a := newFakeChat(t, tt.act)
+				if tt.aUnreached {
+					a.srv.Close()
+				}
+				b := newFakeChat(t, nil)
+				s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+					routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1)}})
+				var out chatOutput
+
+				call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Stream: stream, Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "REQ-F", out.emit)
+
+				if err != nil {
+					t.Fatalf("换到下一个目标后应成功，实际报错: %v", err)
+				}
+				if call.Target.Upstream.ID != "b" {
+					t.Errorf("应由上游 b 应答，实际 %+v", call.Target)
+				}
+				if len(b.requests()) != 1 || b.requests()[0].Stream != stream {
+					t.Errorf("上游 b 应收到 1 个流式标记为 %v 的请求，实际 %+v", stream, b.requests())
+				}
+				// 调用方只看到 b 的输出：流式是两个分片，非流式是一个完整的应答
+				for i, c := range out.calls {
+					if c.Target.Upstream.ID != "b" {
+						t.Errorf("第 %d 次输出应来自上游 b，实际 %+v", i+1, c.Target)
+					}
+				}
+				want := 1
+				if stream {
+					want = 2
+				}
+				if len(out.calls) != want || out.deltas != "好的" {
+					t.Errorf("应有 %d 次输出、内容 %q，实际 %d 次、%q", want, "好的", len(out.calls), out.deltas)
+				}
+
+				// 两个目标各有一条转换记录，失败的那条带着原因
+				records := s.Records()
+				if len(records) != 2 {
+					t.Fatalf("应记下 2 条转换记录，实际 %d", len(records))
+				}
+				if ok, failed := records[0], records[1]; ok.Upstream != "b" || ok.Error != "" || failed.Upstream != "a" ||
+					failed.RequestID != "REQ-F" || failed.Route != "chat" || failed.Error == "" {
+					t.Errorf("记录应是一条成功的（b）和一条带失败原因的（a），实际 %+v / %+v", ok, failed)
+				}
+			})
+		}
+	}
+}
+
+// 有权重的目标都失败了，才轮到备用的。
+func TestChat_BackupUsedWhenActiveFail(t *testing.T) {
+	a := newFakeChat(t, failWith(http.StatusServiceUnavailable, "busy"))
+	spare := newFakeChat(t, nil)
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a"), spare.upstream("spare")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 3), target("spare", "fallback-model", 0)}})
+
+	call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	if call.Target.Upstream.ID != "spare" || call.Target.Model != "fallback-model" {
+		t.Errorf("应由备用目标应答，实际 %+v", call.Target)
+	}
+	if got := spare.requests(); len(got) != 1 || got[0].Model != "fallback-model" {
+		t.Errorf("备用上游应收到 1 个请求，实际 %+v", got)
+	}
+}
+
+// 已经给调用方写出过内容之后，目标再失败就不换了：流到一半的响应没法从头再来。
+func TestChat_NoFailoverAfterOutput(t *testing.T) {
+	a := newFakeChat(t, func(w http.ResponseWriter, _ *http.Request, _ chatSeen) {
+		// 写出一段话，然后没有结束标记就断了
+		w.Header().Set("Content-Type", "application/x-ndjson")
+		fmt.Fprint(w, `{"message":{"role":"assistant","content":"说了一半"}}`+"\n")
+	})
+	b := newFakeChat(t, nil)
+	s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1)}})
+	var out chatOutput
+
+	call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Stream: true, Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "REQ-H", out.emit)
+
+	wantError(t, err, http.StatusBadGateway, "upstream_bad_response")
+	if call == nil || call.Target.Upstream.ID != "a" {
+		t.Errorf("应返回失败的那一次调用（上游 a），实际 %+v", call)
+	}
+	if len(b.requests()) != 0 {
+		t.Errorf("已经写出过内容之后不应再试别的目标，实际请求了上游 b %d 次", len(b.requests()))
+	}
+	if out.deltas != "说了一半" {
+		t.Errorf("已经写出去的内容应原样交给调用方，实际 %q", out.deltas)
+	}
+	if records := s.Records(); len(records) != 1 || records[0].Error == "" {
+		t.Errorf("应留下一条带失败原因的记录，实际 %+v", records)
+	}
+}
+
+// 全部目标都失败：返回第一个目标的错误，说明里带上其余目标失败的原因。
+func TestChat_AllTargetsFail(t *testing.T) {
+	a := newFakeChat(t, failWith(http.StatusNotFound, "model 'chat' not found"))
+	b := newFakeChat(t, nil)
+	b.srv.Close()
+	c := newFakeChat(t, failWith(http.StatusInternalServerError, "boom"))
+	s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b"), c.upstream("c")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "real-b", 1), target("c", "", 0)}})
+
+	call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+	// 错误按第一个目标定的：a 找不到模型
+	wantError(t, err, http.StatusNotFound, "model_not_found")
+	var e *llm.Error
+	errors.As(err, &e)
+	if !strings.Contains(e.Message, "上游 a 找不到模型 chat") {
+		t.Errorf("说明里应有第一个目标失败的原因，实际 %q", e.Message)
+	}
+	for _, want := range []string{"其它目标也试过了", "上游 b 上的模型 real-b", "连不上上游 b", "上游 c 上的模型 chat", "HTTP 500"} {
+		if !strings.Contains(e.Message, want) {
+			t.Errorf("说明里应有 %q，实际 %q", want, e.Message)
+		}
+	}
+	// 每个目标都试过一次
+	if len(a.requests()) != 1 || len(c.requests()) != 1 {
+		t.Errorf("每个目标应各试一次，实际 a=%d c=%d", len(a.requests()), len(c.requests()))
+	}
+	if call == nil || call.Target.Upstream.ID != "a" {
+		t.Errorf("应返回第一个失败的尝试（上游 a），实际 %+v", call)
+	}
+	if records := s.Records(); len(records) != 3 {
+		t.Errorf("三个目标应各有一条记录，实际 %d 条", len(records))
+	} else if records[2].Upstream != "a" || records[2].Error == "" || records[1].Upstream != "b" || records[1].Error == "" || records[0].Upstream != "c" || records[0].Error == "" {
+		t.Errorf("三条记录都应带上失败原因，实际 %+v", records)
+	}
+}
+
+// 说明里附的「其余目标为什么失败」每一条都有长度上限：上游给的错误正文可能很长。
+func TestWithOtherFailures_BriefsTheRest(t *testing.T) {
+	long := llm.NewError(http.StatusBadGateway, llm.TypeUpstream, "upstream_error", strings.Repeat("长", 500))
+
+	err := withOtherFailures(llm.NewError(502, llm.TypeUpstream, "upstream_error", "第一个失败了"), []targetFailure{
+		{target: Target{Upstream: upstream.Upstream{ID: "b"}, Model: "m"}, err: long},
+	})
+
+	var e *llm.Error
+	errors.As(err, &e)
+	want := "第一个失败了（这条路由的其它目标也试过了，同样失败：上游 b 上的模型 m: " + strings.Repeat("长", failureBriefLen) + "…）"
+	if e.Message != want {
+		t.Errorf("说明不符合预期:\n得到 %q\n期望 %q", e.Message, want)
+	}
+	// 原来的错误不被修改
+	if long.Message != strings.Repeat("长", 500) {
+		t.Error("不应修改原来的错误")
+	}
+	// 不是给调用方的错误时原样返回
+	plain := errors.New("内部错误")
+	if withOtherFailures(plain, nil) != plain {
+		t.Error("别的错误应原样返回")
+	}
+}
+
+// 调用方断开了：请求就此结束，不换目标（换了也没人接收）。
+func TestChat_CallerGoneDoesNotFailover(t *testing.T) {
+	a := newFakeChat(t, func(_ http.ResponseWriter, r *http.Request, _ chatSeen) {
+		// 一直不回答，直到调用方断开
+		<-r.Context().Done()
+	})
+	b := newFakeChat(t, nil)
+	s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1)}})
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+	defer cancel()
+
+	_, err := s.Chat(ctx, &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+	if err == nil {
+		t.Fatal("调用方断开之后应返回错误")
+	}
+	if len(b.requests()) != 0 {
+		t.Errorf("调用方断开时不应换目标，实际请求了上游 b %d 次", len(b.requests()))
+	}
+}
+
+// 换不换目标只看「是不是这个目标的上游出的错」。下面几种情况换了也没用：请求本身的问题、调用方断开。
+// 这里把对话适配器换成假的，因为这几种情况没法靠假的 HTTP 服务稳定地造出来。
+func TestChat_OnlyUpstreamFailuresFailOver(t *testing.T) {
+	newService := func(t *testing.T) *Service {
+		a := newFakeChat(t, nil)
+		b := newFakeChat(t, nil)
+		return newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+			routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1)}})
+	}
+	messages := []llm.Message{{Role: llm.RoleUser, Content: "你好"}}
+
+	// 适配器按请求算被取了几次，就是试了几个目标
+	providers := func(p upstream.ChatProvider) (*Service, *int32) {
+		original := chatProviderFor
+		t.Cleanup(func() { chatProviderFor = original })
+		asked := new(int32)
+		chatProviderFor = func(upstream.Upstream) (upstream.ChatProvider, bool) {
+			*asked++
+			return p, true
+		}
+		return newService(t), asked
+	}
+
+	t.Run("请求本身的问题", func(t *testing.T) {
+		s, asked := providers(&fakeChatProvider{err: llm.BadParameter("temperature", "取值超出范围")})
+
+		_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: messages}, "", (&chatOutput{}).emit)
+
+		wantError(t, err, http.StatusBadRequest, "")
+		if *asked != 1 {
+			t.Errorf("请求本身有问题时不该换目标，实际试了 %d 个", *asked)
+		}
+	})
+
+	t.Run("向调用方写出响应失败", func(t *testing.T) {
+		s, asked := providers(&fakeChatProvider{})
+		stop := errors.New("调用方已经断开")
+
+		_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: messages}, "", func(*Call, llm.StreamEvent) error {
+			return stop
+		})
+
+		if !errors.Is(err, stop) {
+			t.Errorf("emit 的错误应原样返回，实际 %v", err)
+		}
+		if *asked != 1 {
+			t.Errorf("调用方断开时不该换目标，实际试了 %d 个", *asked)
+		}
+	})
+
+	t.Run("不支持对话的上游跳过", func(t *testing.T) {
+		original := chatProviderFor
+		t.Cleanup(func() { chatProviderFor = original })
+		chatProviderFor = func(u upstream.Upstream) (upstream.ChatProvider, bool) {
+			if u.ID == "a" {
+				return nil, false
+			}
+			return &fakeChatProvider{}, true
+		}
+		s := newService(t)
+
+		call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: messages}, "", (&chatOutput{}).emit)
+
+		if err != nil {
+			t.Fatalf("Chat() 报错: %v", err)
+		}
+		if call.Target.Upstream.ID != "b" {
+			t.Errorf("应交给支持对话的目标 b，实际 %+v", call.Target)
+		}
+	})
+
+	t.Run("都不支持对话", func(t *testing.T) {
+		original := chatProviderFor
+		t.Cleanup(func() { chatProviderFor = original })
+		chatProviderFor = func(upstream.Upstream) (upstream.ChatProvider, bool) { return nil, false }
+		s := newService(t)
+
+		_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: messages}, "", (&chatOutput{}).emit)
+
+		wantError(t, err, http.StatusInternalServerError, "unsupported_upstream")
+	})
+}
+
+// 规则的命中次数按请求记，不按尝试记：一个请求换了目标重试，只算一次。
+func TestChat_HitsCountedOncePerRequest(t *testing.T) {
+	a := newFakeChat(t, failWith(http.StatusInternalServerError, "boom"))
+	b := newFakeChat(t, nil)
+	s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "gemma3:4b", 1), target("b", "gemma3:4b", 1)}})
+
+	_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "你好"},
+		{Role: llm.RoleSystem, Content: "位置靠后的指令"},
+	}}, "", (&chatOutput{}).emit)
+
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	// 两个目标那边的模型都属于 gemma 家族，两次尝试都做了 system 置顶的转换
+	if hits := hitsOf(s, "system-first"); hits != 1 {
+		t.Errorf("一次请求只应记 1 次命中，实际 %d", hits)
+	}
+}
+
+// 一个路由的各个目标可能是不同的模型：每个目标按自己那边的模型转换。
+func TestChat_TransformsForEachTarget(t *testing.T) {
+	a := newFakeChat(t, failWith(http.StatusInternalServerError, "boom"))
+	b := newFakeChat(t, nil)
+	s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "gemma3:4b", 1), target("b", "qwen2.5:7b", 1)}})
+
+	_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "一"},
+		{Role: llm.RoleUser, Content: "二"},
+	}}, "", (&chatOutput{}).emit)
+
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	// gemma 的模板要求角色交替：连续的两条 user 合并成一条。qwen 不用合并
+	if got := a.requests(); len(got) != 1 || got[0].Roles != "user" {
+		t.Errorf("发给 gemma 的应是合并之后的一条消息，实际 %+v", got)
+	}
+	if got := b.requests(); len(got) != 1 || got[0].Roles != "user, user" {
+		t.Errorf("发给 qwen 的应是原来的两条消息，实际 %+v", got)
+	}
+	records := s.Records()
+	if len(records) != 2 || records[0].Model != "qwen2.5:7b" || records[0].Family != "qwen" || records[0].Error != "" ||
+		records[1].Model != "gemma3:4b" || records[1].Family != "gemma" || records[1].Error == "" {
+		t.Errorf("两个目标的记录应各自记下那边的模型和家族，实际 %+v", records)
+	}
+}
+
+// 路由指向的上游已经不在了（不该发生：保存路由和删除上游时都检查过），跳过它；一个不剩时说明原因。
+func TestChat_RouteTargetsMissing(t *testing.T) {
+	a := newFakeChat(t, nil)
+	routes := []routing.Route{{Name: "chat", Targets: []routing.Target{target("gone", "", 1), target("a", "real-model", 1)}}}
+
+	t.Run("还剩一个", func(t *testing.T) {
+		s := newRouted(t, nil, []upstream.Upstream{a.upstream("a")}, routes...)
+
+		call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+		if err != nil {
+			t.Fatalf("Chat() 报错: %v", err)
+		}
+		if call.Target.Upstream.ID != "a" || call.Target.Model != "real-model" {
+			t.Errorf("应交给还在的那个目标，实际 %+v", call.Target)
+		}
+	})
+
+	t.Run("一个不剩", func(t *testing.T) {
+		s := newRouted(t, nil, nil, routes...)
+
+		_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+		// 不能退回去按模型名找上游：chat 是给调用方看的名字，上游那边没有它
+		wantError(t, err, http.StatusServiceUnavailable, "route_unavailable")
+	})
+}
+
+// 选不出去处的请求不留转换记录、不调用 emit。
+func TestChat_Unroutable(t *testing.T) {
+	s := newRouted(t, nil, nil)
+
+	call, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: []llm.Message{{Role: llm.RoleUser, Content: "你好"}}}, "", (&chatOutput{}).emit)
+
+	wantError(t, err, http.StatusServiceUnavailable, "no_upstream")
+	if call != nil || len(s.Records()) != 0 {
+		t.Errorf("选不出去处时不应有调用和记录，实际 call=%v 记录 %d 条", call, len(s.Records()))
+	}
+}
+
+// ---- 模型列表、试一试、查一查 ----
+
+// 模型列表先列路由，再列各上游的模型；和路由重名的上游模型不列（请求它时走的是路由）。
+func TestModels_WithRoutes(t *testing.T) {
+	a := newFakeChat(t, nil, "a-model", "shared")
+	b := newFakeChat(t, nil, "b-model", "shared")
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "shared", Targets: []routing.Target{target("a", "", 1)}},
+		routing.Route{Name: "alias", Targets: []routing.Target{target("b", "b-model", 1)}})
+
+	got := s.Models(context.Background())
+
+	var keys []string
+	for _, e := range got {
+		if e.Route != "" {
+			keys = append(keys, "路由 "+e.Route)
+			continue
+		}
+		keys = append(keys, e.Upstream.ID+"/"+e.Model.ID)
+	}
+	if want := []string{"路由 shared", "路由 alias", "a/a-model", "b/b-model"}; strings.Join(keys, ", ") != strings.Join(want, ", ") {
+		t.Errorf("模型列表 = %v，期望 %v", keys, want)
+	}
+}
+
+// 试一试：模型名命中路由时，按排在第一位的那个目标转换，并说明命中的路由和目标个数。
+func TestPreview_Routed(t *testing.T) {
+	a := newFakeChat(t, nil)
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "gemma3:4b", 1), target("a", "qwen2.5:7b", 0)}})
+	messages := func() []llm.Message {
+		return []llm.Message{{Role: llm.RoleUser, Content: "一"}, {Role: llm.RoleUser, Content: "二"}}
+	}
+
+	got := s.Preview(context.Background(), &llm.ChatRequest{Model: "chat", Messages: messages()})
+
+	if got.Model != "gemma3:4b" || got.Family != "gemma" || got.Upstream != "a" || got.Route != "chat" || got.RouteTargets != 2 {
+		t.Errorf("试一试的结果不符合预期: %+v", got)
+	}
+	if got.After != "user" || len(got.Messages) != 1 || got.Messages[0].Content != "一\n\n二" {
+		t.Errorf("应按第一个目标的模型（gemma）转换，实际 %+v", got.Messages)
+	}
+
+	// 没有命中路由时不带路由信息
+	got = s.Preview(context.Background(), &llm.ChatRequest{Model: "随便写", Messages: messages()})
+	if got.Route != "" || got.RouteTargets != 0 || got.Upstream != "a" || got.After != "user, user" {
+		t.Errorf("没有命中路由时不应带路由信息，实际 %+v", got)
+	}
+}
+
+// 查一查：说清楚一个模型名会交给谁。
+func TestLookup(t *testing.T) {
+	ctx := context.Background()
+	a := newFakeChat(t, nil, "a-model")
+	b := newFakeChat(t, nil, "b-model")
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "a-model", 3), target("b", "", 1), target("b", "b-model", 0)}})
+
+	got := s.Lookup(ctx, "chat")
+
+	if got.Model != "chat" || got.Via != ViaRoute || got.Route.Name != "chat" || got.Upstream != "" || got.Error != "" {
+		t.Errorf("命中的应是路由: %+v", got)
+	}
+	if shares := fmt.Sprint(got.Shares); shares != "[0.75 0.25 0]" {
+		t.Errorf("比例不符合预期: %s", shares)
+	}
+
+	// 没有命中路由：按模型名直接找上游
+	if got := s.Lookup(ctx, "b-model"); got.Via != ViaUpstream || got.Upstream != "b" || got.Error != "" || got.Route.Name != "" {
+		t.Errorf("没有命中路由时应直接找上游 b: %+v", got)
+	}
+
+	// 找不到模型：说明原因
+	if got := s.Lookup(ctx, "ghost"); got.Via != "" || got.Error == "" || !strings.Contains(got.Error, "ghost") {
+		t.Errorf("找不到模型时应说明原因: %+v", got)
+	}
+
+	empty, _ := newService(t)
+	if got := empty.Lookup(ctx, "x"); got.Via != "" || !strings.Contains(got.Error, "还没有添加上游") {
+		t.Errorf("没有上游时应说明原因: %+v", got)
+	}
+}

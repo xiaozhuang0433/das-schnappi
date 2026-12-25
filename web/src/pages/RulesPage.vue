@@ -254,6 +254,7 @@ onMounted(load);
         <h2 id="preview-title" class="text-lg font-semibold tracking-tight text-slate-900">试一试</h2>
         <p class="mt-1 text-[13px] leading-6 text-slate-500 max-w-[52em]">
           拿一个对话请求，看它发出去之前会被怎么转换。不会调用上游，也不留转换记录。
+          模型名是路由名时，按这条路由排在第一位的那个目标转换。
         </p>
         <div class="panel mt-4 grid grid-cols-1 lg:grid-cols-2">
           <form class="p-5 sm:p-6 space-y-4 border-b lg:border-b-0 lg:border-r border-slate-100" @submit.prevent="runPreview">
@@ -320,6 +321,13 @@ onMounted(load);
                 <div v-if="preview.upstream" class="grid grid-cols-[4rem_minmax(0,1fr)] gap-x-3">
                   <dt class="text-slate-500">上游</dt>
                   <dd class="font-mono text-slate-900">{{ preview.upstream }}</dd>
+                </div>
+                <div v-if="preview.route" class="grid grid-cols-[4rem_minmax(0,1fr)] gap-x-3">
+                  <dt class="text-slate-500">路由</dt>
+                  <dd class="min-w-0 break-words">
+                    命中路由 <code class="font-mono text-slate-900">{{ preview.route }}</code>
+                    <span class="text-slate-500">，按上游那边的 <code class="font-mono text-slate-700">{{ preview.model }}</code> 转换<template v-if="preview.routeTargets">（这条路由有 {{ preview.routeTargets }} 个目标，只看排在第一位的那个）</template></span>
+                  </dd>
                 </div>
                 <div class="grid grid-cols-[4rem_minmax(0,1fr)] gap-x-3">
                   <dt class="text-slate-500">结构</dt>
@@ -484,7 +492,8 @@ onMounted(load);
           <div>
             <h2 id="records-title" class="text-lg font-semibold tracking-tight text-slate-900">最近的转换</h2>
             <p class="mt-1 text-xs leading-5 text-slate-500 max-w-[48em]">
-              每个对话请求一条，最新的在前。只保留最近 200 条，存在内存里，网关重启后清空；只记结构，不记消息内容。
+              发向上游的每次尝试一条，最新的在前：经路由转发并换过目标时，一次请求会有好几条，失败的那条带着原因。
+              只保留最近 200 条，存在内存里，网关重启后清空；只记结构，不记消息内容。
             </p>
           </div>
           <button type="button" class="btn btn-secondary" :disabled="recordsLoading" @click="loadRecords">
@@ -495,19 +504,27 @@ onMounted(load);
           <p v-if="recordsError" class="p-6 text-sm leading-6 text-red-700">转换记录读取失败：{{ recordsError }}</p>
           <p v-else-if="!records.length" class="p-6 text-sm text-slate-500">还没有对话请求经过网关。</p>
           <ul v-else class="divide-y divide-slate-100">
+            <!-- 同一次请求经路由转发时会有好几条记录（每个试过的目标一条），所以标识里带上序号 -->
             <li
-              v-for="record in records"
-              :key="record.requestId"
+              v-for="(record, index) in records"
+              :key="`${record.requestId}-${index}`"
               class="grid grid-cols-1 md:grid-cols-[minmax(0,1fr)_minmax(0,1.3fr)] gap-x-8 gap-y-2 px-5 sm:px-6 py-3.5"
             >
               <div class="min-w-0 text-[13px] leading-6">
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <!-- 经路由转发时请求的模型名和上游那边的不同：两个都写出来 -->
+                  <template v-if="record.route">
+                    <code class="font-mono text-slate-900 break-all">{{ record.requestedModel }}</code>
+                    <span class="text-slate-400" aria-hidden="true">→</span>
+                  </template>
                   <code class="font-mono text-slate-900 break-all">{{ record.model }}</code>
                   <span v-if="record.family" class="chip bg-slate-100 text-slate-600">{{ familyTitle(record.family) }}</span>
+                  <span v-if="record.error" class="chip bg-red-50 text-red-700 ring-1 ring-inset ring-red-200">失败</span>
                 </div>
                 <div class="mt-0.5 flex flex-wrap items-center gap-x-3 text-xs text-slate-500">
                   <span>{{ formatClock(record.time) }}</span>
                   <span v-if="record.upstream">上游 {{ record.upstream }}</span>
+                  <span v-if="record.route">路由 {{ record.route }}</span>
                   <code class="font-mono break-all">{{ record.requestId }}</code>
                 </div>
               </div>
@@ -519,7 +536,9 @@ onMounted(load);
                   </svg>
                   <RoleList :roles="record.after" />
                 </div>
-                <p v-if="record.changes.length" class="mt-1 text-slate-600 break-words">
+                <!-- 失败的尝试（比如换了目标的那一次）写明原因，这时它改动了什么不重要 -->
+                <p v-if="record.error" class="mt-1 text-red-700 break-words">没有成功：{{ record.error }}</p>
+                <p v-else-if="record.changes.length" class="mt-1 text-slate-600 break-words">
                   <span v-for="(change, i) in record.changes" :key="i">{{ i ? '；' : '' }}{{ change.detail }}</span>
                 </p>
                 <p v-else class="mt-1 text-slate-400">没有改动</p>

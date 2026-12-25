@@ -29,10 +29,10 @@ type Options struct {
 	Web fs.FS
 	// Version 是网关版本号，原样展示在系统信息里。
 	Version string
-	// Settings 是运行时的配置：上游、登录账号、调用密钥、转换规则。为 nil 时是一份空的只读配置（没有任何上游、
+	// Settings 是运行时的配置：上游、路由、登录账号、调用密钥、转换规则。为 nil 时是一份空的只读配置（没有任何上游、
 	// 账号和密钥，改动一律报错），只在测试里用。
 	Settings *settings.Service
-	// Gateway 负责把对话请求转发给上游；为 nil 时按 Settings 里的上游和规则自动建立。
+	// Gateway 负责把对话请求转发给上游；为 nil 时按 Settings 里的上游、路由和规则自动建立。
 	Gateway *gateway.Service
 }
 
@@ -68,7 +68,8 @@ func New(opts Options) *Server {
 		gateway:   opts.Gateway,
 	}
 	if s.gateway == nil {
-		s.gateway = gateway.New(sv.Upstreams(), sv.Transform())
+		s.gateway = gateway.New(sv.Upstreams(), sv.Routes(), sv.Transform())
+		s.gateway.LogTo(logger)
 	}
 
 	mux := http.NewServeMux()
@@ -100,6 +101,13 @@ func New(opts Options) *Server {
 	mux.HandleFunc("GET "+apiKeysPath, s.handleAPIKeyList)
 	mux.HandleFunc("POST "+apiKeysPath, s.handleAPIKeyCreate)
 	mux.HandleFunc("DELETE "+apiKeysPath+"/{id}", s.handleAPIKeyDelete)
+	// 路由：调用方使用的模型名 → 上游模型，连同权重和备用目标
+	mux.HandleFunc("GET "+routesPath, s.handleRouteList)
+	mux.HandleFunc("POST "+routesPath, s.handleRouteAdd)
+	mux.HandleFunc("GET "+routesPath+"/lookup", s.handleRouteLookup)
+	// 路由名里可以带斜杠（像 Qwen/Qwen3-8B），所以一条路由的地址写成通配到结尾
+	mux.HandleFunc("PUT "+routesPath+"/{name...}", s.handleRouteUpdate)
+	mux.HandleFunc("DELETE "+routesPath+"/{name...}", s.handleRouteDelete)
 	mux.HandleFunc("PUT "+rulesPath+"/{ruleId}", s.handleRuleOverride)
 	mux.HandleFunc("PUT "+rulesPath+"/families/{familyId}", s.handleFamilyModels)
 	// 结构转换：规则库、试一试、最近的转换记录

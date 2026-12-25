@@ -21,7 +21,7 @@ npm --prefix web run build        # 类型检查 + 生产构建到 web/dist/
 - 管理接口在 `/api/…`，统一返回 JSON，出错时响应体是 `{ "error": "说明" }`（前端在 `src/api/http.ts` 里解析），
   `error` 里已经写明是哪一步失败，页面上原样显示，不要再加一层「××失败：」的前缀。
   数据面接口（OpenAI 兼容的 `/v1/…`）挂在根路径下，按 OpenAI 的格式应答（包括错误的格式），前端不调用它。
-- **配置都在控制台里改**：上游、登录账号、调用密钥、转换规则的覆盖存在服务端的数据库里，由这里的页面管理，改完立即生效、不用重启。
+- **配置都在控制台里改**：上游、路由、登录账号、调用密钥、转换规则的覆盖存在服务端的数据库里，由这里的页面管理，改完立即生效、不用重启。
   不要把它们加回配置文件（`config.yaml` 里现在只有监听地址、日志、数据库文件的位置），也不要在前端缓存这些配置：每次进页面都向服务端重新取。
 - `npm run dev` 默认把请求代理到 `http://127.0.0.1:11435`，Go 服务换了端口时用环境变量 `SCHNAPPI_BACKEND` 覆盖。
   本地第一次启动 Go 服务时，终端里会打印一个设置码，用它创建第一个登录账号。
@@ -33,31 +33,34 @@ src/
 ├── main.ts                       挂载 Vue 应用与路由
 ├── App.vue                       顶层 <RouterView />
 ├── router/index.ts               路由表、占位路由的生成、document.title 同步
-├── types/                        接口与通用类型（system.ts / upstream.ts / rules.ts / auth.ts / apikey.ts / icon.ts / toast.ts）
+├── types/                        接口与通用类型（system.ts / upstream.ts / route.ts / rules.ts / auth.ts / apikey.ts / icon.ts / toast.ts）
 ├── api/                          HTTP 封装（http.ts）与各接口的请求函数
-│                                 （system.ts / upstream.ts / rules.ts / auth.ts / account.ts / apikey.ts）
+│                                 （system.ts / upstream.ts / route.ts / rules.ts / auth.ts / account.ts / apikey.ts）
 ├── composables/                  共享状态与通用逻辑（useSession / useToasts / useClipboard / useBlink）
 ├── utils/
 │   ├── nav.ts                    顶部菜单 TOP_NAV：菜单、路由、占位页的标题与说明的唯一来源
-│   ├── format.ts                 时间、运行时长、文件大小的格式化
+│   ├── format.ts                 时间、运行时长、文件大小、比例的格式化
 │   ├── error.ts                  把请求的异常变成给人看的说明（errorMessage）
 │   ├── credentials.ts            账号名、密码的写法要求（和服务端同一套，提交前先拦一道）
-│   └── list.ts                   文本框和字符串列表之间的互转（一行一项）
+│   ├── list.ts                   文本框和字符串列表之间的互转（一行一项）
+│   └── upstream.ts               上游的显示名称（有名称用名称，没有用标识）
 ├── styles/index.css              Tailwind 入口、公共组件类（.panel/.btn/.field/.chip…）、过渡类
 ├── layouts/AppShell.vue          页面外壳：AppHeader + <RouterView>
 ├── components/
 │   ├── AppHeader.vue             公共顶栏：品牌 + 菜单 + 账号菜单（没有账号时是「创建登录账号」的入口；右侧留 #status 插槽）
 │   ├── AppIcon.vue               图标集（图标名见 types/icon.ts）
 │   ├── UpstreamCard.vue          上游卡片：连通性探测 + 模型列表（窄屏竖排、宽屏表格）；修改、删除交给页面处理
-│   ├── FormDialog.vue            带表单的弹窗：open 控制显示，字段放在插槽里，提交 / 取消 / 清除出错说明走事件
+│   ├── FormDialog.vue            带表单的弹窗：open 控制显示，字段放在插槽里，提交 / 取消 / 清除出错说明走事件；多列的表单传 wide
 │   ├── ConfirmDialog.vue         公共确认弹窗（替代浏览器原生 confirm）
 │   ├── ToastStack.vue            公共轻提示（配合 composables/useToasts）
 │   ├── RoleList.vue              角色序列：把 "system, user" 显示成一排按角色配色的标签（转换规则页用）
+│   ├── RouteTargetList.vue       路由的目标列表：每个目标的上游、模型，连同分到的请求比例（横条）或「备用」标记
 │   └── mascots/                  概览页的几何角色（HomeMascots）
 └── pages/
     ├── LoginPage.vue             登录页（/login，不需要登录就能访问；网关里还没有账号时转到登录账号页）
     ├── OverviewPage.vue          概览（/）：网关运行信息 + 功能模块清单
     ├── UpstreamsPage.vue         上游（/upstreams）：添加、修改、删除上游，及其状态、模型
+    ├── RoutesPage.vue            路由（/routes）：添加、修改、删除路由，查一查一个模型名的去处
     ├── RulesPage.vue             转换规则（/rules）：规则库（可以开关、调整范围）、模型家族、试一试、最近的转换
     ├── APIKeysPage.vue           调用密钥（/keys）：创建、删除；密钥创建后只显示一次
     ├── AccountsPage.vue          登录账号（/accounts）：创建第一个账号、添加、重置密码、删除、改自己的密码
@@ -92,7 +95,7 @@ src/
 - `GET /api/v1/system/info` 的 `apiKeys` 是密钥的个数，0 表示对话接口没有鉴权。概览页据此在顶部提示「对话接口没有鉴权」，
   并在运行信息里显示「调用密钥：未配置 / 已配置 N 个」。系统信息还没加载到、或者加载失败时不提示，免得闪出一条不属实警告。
 
-## 改配置的页面（上游、账号、密钥、转换规则，改动前先读）
+## 改配置的页面（上游、路由、账号、密钥、转换规则，改动前先读）
 
 这几个页面是同一套做法，加新的配置页时照着来：
 
@@ -106,7 +109,7 @@ src/
 - **提示用 `composables/useToasts.ts`**：`const { toasts, toast } = useToasts()`，模板里放 `<ToastStack :toasts="toasts" />`。
   成功的提示说明做了什么（「已保存，立即生效」）；失败的用 `utils/error.ts` 的 `errorMessage(err, '…')` 原样传入，类型是 `'error'`。
 - **删除先确认**，确认框里写明后果（如「之后用它发来的请求会立即被拒绝」）。列表里的删除按钮用 `.btn-ghost-danger`，平时不抢眼。
-- 服务端的 JSON 请求体上限是 8 KB，带了不认识的字段会被拒绝。
+- 服务端的 JSON 请求体上限是 8 KB（路由的写接口是 32 KB），带了不认识的字段会被拒绝。
 - 上游类型的选项在 `pages/UpstreamsPage.vue` 的 `TYPES`，显示名在 `components/UpstreamCard.vue` 的 `TYPE_LABELS`：服务端接了新类型的上游时两处都要加。
 
 ## 转换规则页（改动前先读）
@@ -121,9 +124,22 @@ src/
 - 转换记录只含结构（角色序列和改动说明），**不含消息内容**。不要在前端把对话内容存下来或者拼进记录里。
   记录存在服务端的内存里，最多 200 条，网关重启后清空。
 
+## 路由页（改动前先读）
+
+- 一条路由是「调用方使用的模型名 → 一组目标」，每个目标是某个上游上的某个模型，带一个权重。接口在 `src/api/route.ts`，
+  类型在 `src/types/route.ts`。名字是路由的标识，创建之后不能改；修改是整组目标一起换（`PUT /api/v1/routes/{name}`）。
+- **选哪个目标、失败之后怎么换，都在服务端**（`internal/routing`、`internal/gateway`）：有权重的目标按权重抽签，
+  权重为 0 的只做备用；排在前面的目标在开工之前出错就换下一个，已经给调用方写出过内容之后不换。前端只负责把比例显示出来
+  （`RouteTargetList.vue` 里的横条），**不要在前端另写一份挑选或者故障转移的逻辑**。
+- 没有命中任何路由的模型名照旧直接找上游，路由是追加上去的，不是必经的一步。「查一查」（`GET /api/v1/routes/lookup?model=…`）
+  会把三种情况都返回——命中路由、直接找上游、哪里都去不了（原因在 `error` 里）；查不到不算请求失败，照样是 200。
+- 路由名里可以带斜杠（像 `Qwen/Qwen3-8B`），请求地址里用 `encodeURIComponent` 整个编码。
+- 还有路由指向的上游不能删（服务端回 409），页面上不做额外的拦截，把服务端的说明原样提示出来。
+- 提交时没写权重的目标服务端按 1 算；页面上的新目标默认权重 1。
+
 ## 新增一个功能模块的页面
 
-菜单里标了「尚未实现」的模块（目前只有路由）指向占位页。开始做其中一个时：
+目前菜单里的模块都已实现，没有占位页。以后再有「尚未实现」的模块时，在 `TOP_NAV` 里给它标 `pending`，它就指向占位页。开始做其中一个时：
 
 1. 写 `src/pages/<模块>Page.vue`，在 `src/api/` 里封装它的请求
 2. 在 `src/router/index.ts` 里用它替换对应的占位路由，`meta.nav` 填这个菜单项的 `key`

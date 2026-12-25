@@ -16,6 +16,7 @@ import (
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
@@ -505,6 +506,145 @@ func TestRules(t *testing.T) {
 	}
 }
 
+// 路由：增、改、删，改完马上生效；目标只能指向现有的上游；被路由使用的上游不能删。
+func TestRoutes(t *testing.T) {
+	s, logs := testService(t, tempDB(t))
+	if err := addUpstream(s, local("a", "http://a:11434"), "admin"); err != nil {
+		t.Fatalf("放入上游 a: %v", err)
+	}
+	if err := addUpstream(s, local("b", "http://b:11434"), "admin"); err != nil {
+		t.Fatalf("放入上游 b: %v", err)
+	}
+	targets := func(list ...routing.Target) []routing.Target { return list }
+	add := func(name string, list ...routing.Target) error {
+		_, err := s.AddRoute(routing.Route{Name: name, Targets: list}, "admin")
+		return err
+	}
+
+	if s.Routes().Count() != 0 {
+		t.Error("新数据库里不应有路由")
+	}
+	created, err := s.AddRoute(routing.Route{Name: " chat ", Targets: targets(
+		routing.Target{Upstream: "a", Model: " qwen2.5:7b ", Weight: 3},
+		routing.Target{Upstream: "b", Weight: 0},
+	)}, "admin")
+	if err != nil {
+		t.Fatalf("AddRoute() 报错: %v", err)
+	}
+	// 两头的空白不算数；返回建好的路由
+	if created.Name != "chat" || len(created.Targets) != 2 || created.CreatedAt.IsZero() {
+		t.Errorf("应返回建好的路由，实际 %+v", created)
+	}
+	// 改完马上生效
+	got, ok := s.Routes().Lookup("chat")
+	if !ok || got.Targets[0] != (routing.Target{Upstream: "a", Model: "qwen2.5:7b", Weight: 3}) || got.Targets[1].Weight != 0 {
+		t.Errorf("添加之后应当马上能查到，实际 %+v（找到: %v）", got, ok)
+	}
+	if list, err := s.RouteList(); err != nil || len(list) != 1 || list[0].Name != "chat" || list[0].UpdatedAt.IsZero() {
+		t.Errorf("RouteList() = %+v（%v）", list, err)
+	}
+
+	t.Run("取值有问题", func(t *testing.T) {
+		wantError(t, add("chat", routing.Target{Upstream: "a", Weight: 1}), 409, `路由 "chat" 已经存在`)
+		wantError(t, add("my model", routing.Target{Upstream: "a", Weight: 1}), 400, "模型名不合适")
+		wantError(t, add("x"), 400, "至少要有一个目标")
+		wantError(t, add("x", routing.Target{Upstream: "a", Weight: -1}), 400, "权重")
+		wantError(t, add("x", routing.Target{Upstream: "a", Weight: 0}), 400, "权重大于 0")
+		// 目标只能指向现有的上游
+		wantError(t, add("x", routing.Target{Upstream: "nobody", Weight: 1}), 400, `不存在的上游 "nobody"`)
+		if s.Routes().Count() != 1 {
+			t.Errorf("出错时不应留下路由，实际 %d 条", s.Routes().Count())
+		}
+	})
+
+	t.Run("修改", func(t *testing.T) {
+		got, err := s.UpdateRoute("chat", targets(routing.Target{Upstream: "b", Model: "llama3", Weight: 1}), "admin")
+		if err != nil {
+			t.Fatalf("UpdateRoute() 报错: %v", err)
+		}
+		if got.Name != "chat" || len(got.Targets) != 1 || got.Targets[0] != (routing.Target{Upstream: "b", Model: "llama3", Weight: 1}) {
+			t.Errorf("修改的结果不符合预期: %+v", got)
+		}
+		if current, _ := s.Routes().Lookup("chat"); len(current.Targets) != 1 || current.Targets[0].Upstream != "b" {
+			t.Errorf("修改应当马上生效，实际 %+v", current)
+		}
+		wantError(t, func() error {
+			_, err := s.UpdateRoute("chat", targets(routing.Target{Upstream: "nobody", Weight: 1}), "admin")
+			return err
+		}(), 400, `不存在的上游 "nobody"`)
+		wantError(t, func() error {
+			_, err := s.UpdateRoute("ghost", targets(routing.Target{Upstream: "a", Weight: 1}), "admin")
+			return err
+		}(), 404, "路由不存在")
+	})
+
+	t.Run("被路由使用的上游不能删", func(t *testing.T) {
+		wantError(t, s.DeleteUpstream("b", "admin"), 409, "上游 b 还被 1 条路由使用（chat）")
+		if _, ok := s.upstreams.Get("b"); !ok {
+			t.Error("上游不应被删掉")
+		}
+		// 目标里还有它的备用目标时同样不能删：改到别的上游上之后就可以了
+		_, _ = s.UpdateRoute("chat", targets(routing.Target{Upstream: "a", Weight: 1}), "admin")
+		if err := s.DeleteUpstream("b", "admin"); err != nil {
+			t.Errorf("没有路由再用它之后应能删除，实际: %v", err)
+		}
+	})
+
+	t.Run("删除", func(t *testing.T) {
+		if err := s.DeleteRoute("chat", "admin"); err != nil {
+			t.Fatalf("DeleteRoute() 报错: %v", err)
+		}
+		if _, ok := s.Routes().Lookup("chat"); ok || s.Routes().Count() != 0 {
+			t.Error("删除之后应当马上找不到")
+		}
+		wantError(t, s.DeleteRoute("chat", "admin"), 404, "路由不存在")
+	})
+
+	t.Run("重启之后还在", func(t *testing.T) {
+		path := tempDB(t)
+		first, _ := testService(t, path)
+		if err := addUpstream(first, local("keep", "http://127.0.0.1:11434"), ""); err != nil {
+			t.Fatalf("放入上游: %v", err)
+		}
+		if _, err := first.AddRoute(routing.Route{Name: "chat", Targets: targets(routing.Target{Upstream: "keep", Weight: 1})}, ""); err != nil {
+			t.Fatalf("放入路由: %v", err)
+		}
+		_ = first.store.Close()
+
+		again, _ := testService(t, path)
+		if got, ok := again.Routes().Lookup("chat"); !ok || len(got.Targets) != 1 || got.Targets[0].Upstream != "keep" {
+			t.Errorf("重新打开后路由应还在，实际 %+v（存在: %v）", got, ok)
+		}
+	})
+
+	for _, want := range []string{`action="新增路由 chat" by=admin`, `action="修改路由 chat" by=admin`, `action="删除路由 chat" by=admin`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("日志里应有 %q，实际: %s", want, logs.String())
+		}
+	}
+}
+
+// 数据库里的路由指向了不存在的上游（两边对不上，只可能是有人手工改过）：读配置时直接报错，并指出是哪一条。
+// 这一条路由绕过接口直接写进数据库：走接口的话，目标指向不存在的上游时早就被拦下了。
+func TestOpen_RejectsDanglingRoutes(t *testing.T) {
+	path := tempDB(t)
+	s, _ := testService(t, path)
+	if _, err := s.store.InsertRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "ghost", Weight: 1}}}); err != nil {
+		t.Fatalf("直接往数据库里写入路由: %v", err)
+	}
+	_ = s.store.Close()
+
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatalf("重新打开: %v", err)
+	}
+	defer st.Close()
+	_, err = Open(st, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
+	if err == nil || !strings.Contains(err.Error(), "数据库里的配置读不出来") || !strings.Contains(err.Error(), `路由 "chat"`) {
+		t.Errorf("路由指向了不存在的上游时应报错并指出是哪条路由，实际: %v", err)
+	}
+}
+
 // 没有打开数据库时：读是空的，改一律报错，不会把改动悄悄丢掉。
 func TestEmpty(t *testing.T) {
 	s, err := Open(nil, slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)))
@@ -520,6 +660,19 @@ func TestEmpty(t *testing.T) {
 	wantError(t, s.DeleteUser("a", ""), 404, "账号不存在")
 	wantError(t, createKey(s, "a", ""), 503, "没有打开数据库")
 	wantError(t, s.DeleteAPIKey(1, ""), 404, "调用密钥不存在")
+	wantError(t, func() error {
+		_, err := s.AddRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}, "")
+		return err
+	}(), 503, "没有打开数据库")
+	wantError(t, func() error {
+		_, err := s.UpdateRoute("chat", []routing.Target{{Upstream: "a", Weight: 1}}, "")
+		return err
+	}(), 404, "路由不存在")
+	wantError(t, s.DeleteRoute("chat", ""), 404, "路由不存在")
+	got, ok := s.Routes().Lookup("chat")
+	if s.Routes().Count() != 0 || ok || got.Name != "" || got.Targets != nil {
+		t.Errorf("应是一份没有路由的空配置，实际 %d 条，chat = %+v（找到: %v）", s.Routes().Count(), got, ok)
+	}
 	wantError(t, s.SetRuleOverride("system-first", transform.RuleConfig{Disabled: true}, ""), 503, "没有打开数据库")
 	wantError(t, s.SetFamilyModels("qwen", []string{"x"}, ""), 503, "没有打开数据库")
 	wantError(t, s.Setup("a", "secret-密码", "code", "10.0.0.1"), 503, "没有打开数据库")
@@ -589,6 +742,11 @@ func TestInternalErrors(t *testing.T) {
 	wantError(t, s.SetRuleOverride("system-first", transform.RuleConfig{}, ""), 500, "出错，请看网关的日志")
 	wantError(t, s.SetFamilyModels("qwen", []string{"x"}, ""), 500, "出错，请看网关的日志")
 	wantError(t, s.Setup("a", "secret-密码", "code", "10.0.0.1"), 500, "出错，请看网关的日志")
+	wantError(t, func() error {
+		_, err := s.AddRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}, "")
+		return err
+	}(), 500, "出错，请看网关的日志")
+	wantError(t, s.DeleteRoute("chat", ""), 404, "路由不存在")
 	if !strings.Contains(logs.String(), "处理配置时出错") {
 		t.Errorf("日志里应记下出错的细节，实际: %s", logs.String())
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
 	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
@@ -56,7 +57,7 @@ func TestReportConfig_FreshGateway(t *testing.T) {
 
 	logs := report(t, slog.LevelInfo, sv, st)
 
-	for _, want := range []string{"已从数据库加载配置", st.Path(), "upstreams=0 accounts=0 apiKeys=0", "还没有登录账号", "setupCode=", "还没有调用密钥"} {
+	for _, want := range []string{"已从数据库加载配置", st.Path(), "upstreams=0 routes=0 accounts=0 apiKeys=0", "还没有登录账号", "setupCode=", "还没有调用密钥"} {
 		wantInLog(t, logs, want)
 	}
 	if !strings.Contains(logs, "level=WARN msg=还没有登录账号") {
@@ -90,10 +91,13 @@ func TestReportConfig_Configured(t *testing.T) {
 	if _, err := sv.CreateAPIKey("laptop", "admin"); err != nil {
 		t.Fatalf("CreateAPIKey() 报错: %v", err)
 	}
+	if _, err := sv.AddRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}, "admin"); err != nil {
+		t.Fatalf("AddRoute() 报错: %v", err)
+	}
 
 	logs := report(t, slog.LevelInfo, sv, st)
 
-	wantInLog(t, logs, "upstreams=1 accounts=1 apiKeys=1")
+	wantInLog(t, logs, "upstreams=1 routes=1 accounts=1 apiKeys=1")
 	for _, unwanted := range []string{"setupCode=", "还没有登录账号", "还没有调用密钥"} {
 		notInLog(t, logs, unwanted)
 	}

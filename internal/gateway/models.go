@@ -94,18 +94,24 @@ func sameEndpoint(a, b upstream.Upstream) bool {
 	return a.Type == b.Type && a.BaseURL == b.BaseURL
 }
 
-// ModelEntry 是模型列表里的一项：一个上游提供的一个模型。
+// ModelEntry 是模型列表里的一项：一条路由，或者一个上游提供的一个模型。
 type ModelEntry struct {
 	Upstream upstream.Upstream
 	Model    upstream.Model
+	// Route 非空表示这一项是一条路由：Model.ID 就是路由名，调用方用它请求，由网关转给某个上游模型。这时 Upstream 没有意义。
+	Route string
 }
 
-// Models 返回全部上游提供的模型，按上游的配置顺序排列。
-// 不同上游之间重名的模型只保留先出现的那个：选上游时选的也是它。
+// Models 返回网关对外提供的全部模型：先列路由（调用方用的就是这些名字），再按上游的配置顺序列它们各自提供的模型。
+// 路由和上游模型重名时只列路由：请求这个名字时走的就是它。不同上游之间重名的模型只保留先出现的那个，选上游时选的也是它。
 // 暂时问不到模型列表的上游会被跳过。
 func (s *Service) Models(ctx context.Context) []ModelEntry {
 	out := make([]ModelEntry, 0)
 	seen := make(map[string]bool)
+	for _, r := range s.routes.List() {
+		seen[r.Name] = true
+		out = append(out, ModelEntry{Route: r.Name, Model: upstream.Model{ID: r.Name}})
+	}
 	for _, u := range s.upstreams.List() {
 		models, err := s.models.List(ctx, u.ID)
 		if err != nil {

@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
@@ -28,6 +29,8 @@ type chatOllama struct {
 	*httptest.Server
 	mu   sync.Mutex
 	last map[string]any
+	// chats 是一共收到多少个对话请求。
+	chats atomic.Int32
 }
 
 // streamReply 是 chatOllama 的流式应答（逐行 JSON，格式取自 Ollama 官方文档的示例）。
@@ -53,6 +56,7 @@ func newFakeOllama(t *testing.T) *chatOllama {
 		f.mu.Lock()
 		f.last = req
 		f.mu.Unlock()
+		f.chats.Add(1)
 
 		stream, _ := req["stream"].(bool)
 		switch req["model"] {

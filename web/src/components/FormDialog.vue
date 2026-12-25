@@ -6,6 +6,8 @@ const props = defineProps<{
   open: boolean;
   title: string;
   submitText: string;
+  /** 宽弹窗：表单里有并排的多列（比如一行好几个输入框的列表）时用。窄屏上一样占满宽度 */
+  wide?: boolean;
   /** 正在提交：按钮显示进度，期间不能重复提交，也不能关掉 */
   busy?: boolean;
   /** 出错时的说明，直接显示在表单下面 */
@@ -60,7 +62,8 @@ function onInput(): void {
         role="dialog"
         aria-modal="true"
         :aria-label="title"
-        class="modal-body !max-w-[460px] p-6 max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        class="modal-body p-6 max-h-[calc(100dvh-2rem)] overflow-y-auto"
+        :class="wide ? '!max-w-[720px]' : '!max-w-[460px]'"
         novalidate
         @submit.prevent="submit"
         @input="onInput"

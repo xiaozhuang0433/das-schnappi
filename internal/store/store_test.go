@@ -1,7 +1,9 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -11,6 +13,7 @@ import (
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
@@ -452,5 +455,176 @@ func TestOpen_FailsCleanlyOnUnwritableLocation(t *testing.T) {
 	// 路径里有一段是普通文件：目录建不出来，要报错而不是悄悄写到别处
 	if _, err := Open(filepath.Join(blocked, "sub", "gw.db")); err == nil {
 		t.Error("建不出目录时应报错")
+	}
+}
+
+// 路由：增、改、删，按添加的先后排列，重新打开之后还在。
+func TestRoutes(t *testing.T) {
+	st := openTest(t)
+
+	list, err := st.Routes()
+	if err != nil || list == nil || len(list) != 0 {
+		t.Errorf("新的数据库里不应有路由，且应返回空列表，实际 %#v（%v）", list, err)
+	}
+
+	a, err := st.InsertRoute(routing.Route{Name: "chat", Targets: []routing.Target{
+		{Upstream: "a", Model: "qwen2.5:7b", Weight: 3},
+		{Upstream: "b", Weight: 0},
+	}})
+	if err != nil {
+		t.Fatalf("InsertRoute() 报错: %v", err)
+	}
+	if a.Name != "chat" || len(a.Targets) != 2 || a.CreatedAt.IsZero() || a.UpdatedAt.IsZero() {
+		t.Errorf("应返回建好的路由，实际 %+v", a)
+	}
+	if _, err := st.InsertRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}); !errors.Is(err, ErrConflict) {
+		t.Errorf("重名应返回 ErrConflict，实际: %v", err)
+	}
+	if _, err := st.InsertRoute(routing.Route{Name: "org/vision", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}); err != nil {
+		t.Fatalf("InsertRoute() 报错: %v", err)
+	}
+
+	// 改目标：创建时间不变，修改时间更新
+	got, err := st.UpdateRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "c", Weight: 1}}})
+	if err != nil {
+		t.Fatalf("UpdateRoute() 报错: %v", err)
+	}
+	if len(got.Targets) != 1 || got.Targets[0].Upstream != "c" || !got.CreatedAt.Equal(a.CreatedAt) || got.UpdatedAt.Before(got.CreatedAt) {
+		t.Errorf("修改的结果不符合预期: %+v", got)
+	}
+	if _, err := st.UpdateRoute(routing.Route{Name: "ghost", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}); !errors.Is(err, ErrNotFound) {
+		t.Errorf("改不存在的路由应返回 ErrNotFound，实际: %v", err)
+	}
+
+	list, err = st.Routes()
+	if err != nil || len(list) != 2 {
+		t.Fatalf("Routes() = %+v（%v）", list, err)
+	}
+	if list[0].Name != "chat" || list[1].Name != "org/vision" {
+		t.Errorf("应按添加的先后排列，实际 %s、%s", list[0].Name, list[1].Name)
+	}
+	// 空着的模型名保持为空；带斜杠的名字、权重大于 0 都原样存取
+	if want := []routing.Target{{Upstream: "c", Weight: 1}}; !reflect.DeepEqual(list[0].Targets, want) {
+		t.Errorf("目标存取之后应原样回来，实际 %+v，期望 %+v", list[0].Targets, want)
+	}
+	if want := []routing.Target{{Upstream: "a", Weight: 1}}; !reflect.DeepEqual(list[1].Targets, want) {
+		t.Errorf("目标存取之后应原样回来，实际 %+v，期望 %+v", list[1].Targets, want)
+	}
+
+	if err := st.DeleteRoute("org/vision"); err != nil {
+		t.Fatalf("DeleteRoute() 报错: %v", err)
+	}
+	if err := st.DeleteRoute("org/vision"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("再删一次应返回 ErrNotFound，实际: %v", err)
+	}
+
+	// 关掉重新打开：还在
+	path := st.Path()
+	_ = st.Close()
+	again, err := Open(path)
+	if err != nil {
+		t.Fatalf("重新打开: %v", err)
+	}
+	defer again.Close()
+	list, err = again.Routes()
+	if err != nil || len(list) != 1 || list[0].Name != "chat" || list[0].Targets[0].Upstream != "c" || list[0].CreatedAt.IsZero() {
+		t.Errorf("重新打开后路由应还在，实际 %+v（%v）", list, err)
+	}
+
+	// 存的内容坏了：读的时候报错并指出是哪一条，不按「没有目标」算
+	if _, err := again.db.Exec(`UPDATE routes SET targets = '不是列表' WHERE name = 'chat'`); err != nil {
+		t.Fatalf("改坏数据: %v", err)
+	}
+	if _, err := again.Routes(); err == nil || !strings.Contains(err.Error(), "chat") {
+		t.Errorf("目标读不出来时应报错并指出是哪条路由，实际: %v", err)
+	}
+}
+
+// 表结构升级：上一版的数据库（还没有 routes 表）打开之后自动升到最新，原有的数据不受影响。
+func TestMigrate_UpgradesOldDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old.db")
+
+	// 手工造一个只做过第一步升级的数据库，每张表里都放一行：升级不应动上一版已经存下的任何东西
+	dsn := (&url.URL{Scheme: "file", Path: filepath.ToSlash(path)}).String()
+	old, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		t.Fatalf("直接打开数据库: %v", err)
+	}
+	defer old.Close()
+	for _, stmt := range migrations[0] {
+		if _, err := old.Exec(stmt); err != nil {
+			t.Fatalf("建上一版的表: %v", err)
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := old.Exec(`INSERT INTO upstreams (id, name, type, base_url, position, created_at, updated_at)
+		VALUES ('a', '甲', 'ollama', 'http://127.0.0.1:11434', 1, ?, ?)`, now, now); err != nil {
+		t.Fatalf("放入上游: %v", err)
+	}
+	seeds := []struct {
+		sql  string
+		args []any
+	}{
+		{`INSERT INTO users (username, password_hash, created_at, updated_at) VALUES ('admin', 'hash', ?, ?)`, []any{now, now}},
+		{`INSERT INTO api_keys (name, key_hash, created_at) VALUES ('laptop', 'abcdef', ?)`, []any{now}},
+		{`INSERT INTO rule_overrides (rule_id, disabled, models, except_models, updated_at) VALUES ('system-first', 1, '["acme*"]', '[]', ?)`, []any{now}},
+		{`INSERT INTO family_overrides (family_id, models, updated_at) VALUES ('qwen', '["my-qwen"]', ?)`, []any{now}},
+		{`INSERT INTO settings (key, value) VALUES ('setup_code', 'ABCD-EFGH')`, nil},
+	}
+	for _, seed := range seeds {
+		if _, err := old.Exec(seed.sql, seed.args...); err != nil {
+			t.Fatalf("放入上一版的数据（%s）: %v", seed.sql[:40], err)
+		}
+	}
+	if _, err := old.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatalf("记下版本: %v", err)
+	}
+
+	st, err := Open(path)
+	if err != nil {
+		t.Fatalf("打开上一版的数据库不应报错: %v", err)
+	}
+	defer st.Close()
+	var version int
+	if err := st.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) {
+		t.Errorf("表结构应升到第 %d 步，实际 %d（%v）", len(migrations), version, err)
+	}
+	// 原有的数据都在
+	if ups, err := st.Upstreams(); err != nil || len(ups) != 1 || ups[0].ID != "a" || ups[0].Name != "甲" {
+		t.Errorf("升级不应动原有的上游，实际 %+v（%v）", ups, err)
+	}
+	if users, err := st.Users(); err != nil || len(users) != 1 || users[0].Username != "admin" {
+		t.Errorf("升级不应动原有的账号，实际 %+v（%v）", users, err)
+	}
+	if keys, err := st.APIKeys(); err != nil || len(keys) != 1 || keys[0].Name != "laptop" {
+		t.Errorf("升级不应动原有的调用密钥，实际 %+v（%v）", keys, err)
+	}
+	cfg, err := st.Transform()
+	if err != nil || !cfg.Rules["system-first"].Disabled || len(cfg.Families["qwen"]) != 1 || cfg.Families["qwen"][0] != "my-qwen" {
+		t.Errorf("升级不应动原有的规则覆盖，实际 %+v（%v）", cfg, err)
+	}
+	if value, ok, err := st.Setting("setup_code"); err != nil || !ok || value != "ABCD-EFGH" {
+		t.Errorf("升级不应动原有的设置码，实际 %q（%v，%v）", value, ok, err)
+	}
+	// 新表能用了
+	if routes, err := st.Routes(); err != nil || len(routes) != 0 {
+		t.Errorf("升级之后 routes 表应是空的，实际 %+v（%v）", routes, err)
+	}
+	if _, err := st.InsertRoute(routing.Route{Name: "chat", Targets: []routing.Target{{Upstream: "a", Weight: 1}}}); err != nil {
+		t.Fatalf("升级之后应能写路由: %v", err)
+	}
+
+	// 再打开一次：已经是最新，不会再升一遍，数据也还在
+	_ = st.Close()
+	latest, err := Open(path)
+	if err != nil {
+		t.Fatalf("再次打开: %v", err)
+	}
+	defer latest.Close()
+	if err := latest.db.QueryRow(`PRAGMA user_version`).Scan(&version); err != nil || version != len(migrations) {
+		t.Errorf("版本应保持 %d，实际 %d（%v）", len(migrations), version, err)
+	}
+	if routes, err := latest.Routes(); err != nil || len(routes) != 1 {
+		t.Errorf("再次打开后路由应还在，实际 %+v（%v）", routes, err)
 	}
 }

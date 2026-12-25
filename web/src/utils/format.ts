@@ -4,6 +4,13 @@ export function formatTime(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleString('zh-CN', { hour12: false });
 }
 
+/** 把比例（0 到 1）显示成整数百分比，如 67%。不到 1% 的写「<1%」，免得显示成 0% */
+export function formatShare(share: number): string {
+  const percent = share * 100;
+  if (percent > 0 && percent < 1) return '<1%';
+  return `${Math.round(percent)}%`;
+}
+
 /** 运行时长：不足一天显示 时:分:秒，超过一天在前面加上天数 */
 export function formatUptime(totalSeconds: number): string {
   const total = Math.max(0, Math.floor(totalSeconds));

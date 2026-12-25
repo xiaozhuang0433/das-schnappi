@@ -26,6 +26,10 @@ const (
 	transformHeader = "X-Schnappi-Transform"
 	// upstreamHeader 说明这次请求交给了哪个上游。
 	upstreamHeader = "X-Schnappi-Upstream"
+	// modelHeader 说明这次请求在上游那边用的模型名。经路由转发时，它和调用方请求的模型名不一样。
+	modelHeader = "X-Schnappi-Model"
+	// gatewayOwner 是路由在模型列表里的归属：路由是网关自己对外提供的模型名，不属于哪个上游。
+	gatewayOwner = "schnappi"
 )
 
 // handleChatCompletions 是 POST /v1/chat/completions：接收 OpenAI 格式的对话请求，转发给上游。
@@ -46,38 +50,26 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	call, err := s.gateway.Prepare(r.Context(), req, requestID(r.Context()))
-	if err != nil {
-		s.writeChatError(w, r, nil, err, false)
-		return
-	}
-
-	// 响应里写回调用方请求的模型名，不是上游那边的名字
+	// 响应里写回调用方请求的模型名，不是上游那边的：请求的可能是路由名，真正发给上游的是路由目标那边的模型。
+	// 转发不会修改 req，所以直接用它
 	enc := &openai.Encoder{
 		ID:           "chatcmpl-" + strings.ToLower(requestID(r.Context())),
 		Model:        req.Model,
 		Created:      time.Now().Unix(),
-		Fingerprint:  "fp_" + call.Target.Upstream.Type,
 		IncludeUsage: req.IncludeUsage,
-	}
-	// 这两条响应头在任何响应体之前设置
-	w.Header().Set(upstreamHeader, call.Target.Upstream.ID)
-	if ids := ruleIDs(call.Changes); ids != "" {
-		w.Header().Set(transformHeader, ids)
-		s.logger.Debug("已转换请求", "requestId", requestID(r.Context()), "upstream", call.Target.Upstream.ID, "model", call.Target.Model, "changes", details(call.Changes))
 	}
 
 	if !req.Stream {
-		s.chatOnce(w, r, call, req, enc)
+		s.chatOnce(w, r, req, enc)
 		return
 	}
-	s.chatStream(w, r, call, req, enc)
+	s.chatStream(w, r, req, enc)
 }
 
 // chatOnce 处理非流式请求：收齐上游的回答，写成一次完整的响应。
-func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request, call *gateway.Call, req *llm.ChatRequest, enc *openai.Encoder) {
+func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request, req *llm.ChatRequest, enc *openai.Encoder) {
 	var res llm.ChatResponse
-	err := call.Chat(r.Context(), req, func(ev llm.StreamEvent) error {
+	call, err := s.gateway.Chat(r.Context(), req, requestID(r.Context()), func(_ *gateway.Call, ev llm.StreamEvent) error {
 		res.Content += ev.Delta
 		res.FinishReason, res.Usage = ev.FinishReason, ev.Usage
 		return nil
@@ -86,19 +78,24 @@ func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request, call *gateway.
 		s.writeChatError(w, r, call, err, false)
 		return
 	}
+	enc.Fingerprint = fingerprint(call)
+	s.forwardHeaders(w, call, requestID(r.Context()))
 	writeJSON(w, http.StatusOK, enc.Completion(&res))
 }
 
 // chatStream 处理流式请求：上游每产生一段文本，就立即写给调用方。
 // 响应头推迟到写出第一段时才发：如果上游在开工前就出了错（比如找不到模型），还能用正常的状态码返回错误。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, call *gateway.Call, req *llm.ChatRequest, enc *openai.Encoder) {
+// 经路由转发时前面失败的目标会被换掉，所以去向也要等到这时才定得下来。
+func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, req *llm.ChatRequest, enc *openai.Encoder) {
 	rc := http.NewResponseController(w)
 	started := false
-	start := func() {
+	start := func(call *gateway.Call) {
 		if started {
 			return
 		}
 		started = true
+		enc.Fingerprint = fingerprint(call)
+		s.forwardHeaders(w, call, requestID(r.Context()))
 		header := w.Header()
 		header.Set("Content-Type", "text/event-stream; charset=utf-8")
 		header.Set("Cache-Control", "no-cache")
@@ -107,8 +104,8 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, call *gatewa
 		w.WriteHeader(http.StatusOK)
 	}
 
-	err := call.Chat(r.Context(), req, func(ev llm.StreamEvent) error {
-		start()
+	call, err := s.gateway.Chat(r.Context(), req, requestID(r.Context()), func(c *gateway.Call, ev llm.StreamEvent) error {
+		start(c)
 		if err := enc.Event(w, ev); err != nil {
 			return err
 		}
@@ -118,16 +115,41 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, call *gatewa
 		s.writeChatError(w, r, call, err, started)
 		return
 	}
-	start()
+	start(call)
 	_ = enc.Done(w)
 	_ = rc.Flush()
 }
 
-// handleModels 是 GET /v1/models：列出全部上游提供的模型，OpenAI 格式。
+// fingerprint 是写进响应里的标识，说明应答来自哪一类上游。
+func fingerprint(call *gateway.Call) string {
+	return "fp_" + call.Target.Upstream.Type
+}
+
+// forwardHeaders 写下说明请求去向的响应头：交给了哪个上游、在上游那边用的哪个模型、命中了哪些转换规则。
+// 响应头必须在响应体之前写，所以调用的一方要等知道是谁应答了再调用它。
+func (s *Server) forwardHeaders(w http.ResponseWriter, call *gateway.Call, requestID string) {
+	if call == nil {
+		return
+	}
+	header := w.Header()
+	header.Set(upstreamHeader, call.Target.Upstream.ID)
+	header.Set(modelHeader, call.Target.Model)
+	if ids := ruleIDs(call.Changes); ids != "" {
+		header.Set(transformHeader, ids)
+		s.logger.Debug("已转换请求", "requestId", requestID, "upstream", call.Target.Upstream.ID, "model", call.Target.Model, "changes", details(call.Changes))
+	}
+}
+
+// handleModels 是 GET /v1/models：列出网关对外提供的全部模型，OpenAI 格式。
+// 路由排在前面，归属写成网关自己；其余是各上游提供的模型，归属是上游。
 func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	entries := s.gateway.Models(r.Context())
 	models := make([]openai.Model, 0, len(entries))
 	for _, e := range entries {
+		if e.Route != "" {
+			models = append(models, openai.Model{ID: e.Model.ID, OwnedBy: gatewayOwner})
+			continue
+		}
 		created := int64(0)
 		if !e.Model.ModifiedAt.IsZero() {
 			created = e.Model.ModifiedAt.Unix()
@@ -144,6 +166,7 @@ func handleV1NotFound(w http.ResponseWriter, r *http.Request) {
 }
 
 // writeChatError 把转发过程中的错误返回给调用方。
+// call 是出错的（或者第一个出错的）那一次调用；在选去处这一步就出错时为 nil。
 // streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误。
 func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, call *gateway.Call, err error, streaming bool) {
 	if r.Context().Err() != nil {
@@ -151,6 +174,10 @@ func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, call *ga
 		w.WriteHeader(statusClientClosedRequest)
 		s.logger.Debug("调用方在请求完成前断开了", "err", errText(err))
 		return
+	}
+	if !streaming {
+		// 失败的请求也带上去向：看得出请求交给了谁
+		s.forwardHeaders(w, call, requestID(r.Context()))
 	}
 
 	status, body := openai.ErrorBody(err)

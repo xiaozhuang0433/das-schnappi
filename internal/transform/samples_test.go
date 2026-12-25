@@ -207,6 +207,32 @@ func TestRecords(t *testing.T) {
 		}
 	})
 
+	t.Run("记下失败的原因", func(t *testing.T) {
+		// 经路由转发时一次请求有好几个目标，各发往不同的上游：按请求 ID 和上游找到那一条
+		r := NewRecords(10)
+		r.Add(Record{RequestID: "REQ", Upstream: "a"})
+		r.Add(Record{RequestID: "REQ", Upstream: "b"})
+
+		r.Fail("REQ", "a", "连不上")
+
+		got := r.List()
+		if len(got) != 2 || got[0].Upstream != "b" || got[0].Error != "" || got[1].Upstream != "a" || got[1].Error != "连不上" {
+			t.Errorf("只应在那一条上记下原因，实际 %+v", got)
+		}
+	})
+
+	t.Run("找不到对应的记录时什么都不做", func(t *testing.T) {
+		r := NewRecords(10)
+		r.Add(Record{RequestID: "REQ", Upstream: "a"})
+
+		r.Fail("别的请求", "a", "连不上")
+		r.Fail("REQ", "c", "连不上")
+
+		if got := r.List(); got[0].Error != "" {
+			t.Errorf("不应改动记录，实际 %+v", got)
+		}
+	})
+
 	t.Run("满了挤掉最旧的", func(t *testing.T) {
 		r := NewRecords(2)
 		for _, id := range []string{"a", "b", "c"} {
