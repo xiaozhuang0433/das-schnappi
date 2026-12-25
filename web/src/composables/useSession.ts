@@ -1,5 +1,11 @@
 import { ref } from 'vue';
-import { fetchSession, loginRequest, logoutRequest } from '@/api/auth';
+import {
+  changePasswordRequest,
+  fetchSession,
+  loginRequest,
+  logoutRequest,
+  setupRequest,
+} from '@/api/auth';
 import { HttpError } from '@/api/http';
 import type { SessionState } from '@/types/auth';
 
@@ -51,6 +57,19 @@ export async function login(username: string, password: string): Promise<void> {
   accept(await loginRequest(username, password));
 }
 
+/**
+ * 网关还没有任何账号时，用启动日志里的设置码创建第一个账号，并登录。
+ * 设置码不对、短时间内试的次数太多时抛出 HttpError，message 可以直接展示
+ */
+export async function setup(username: string, password: string, code: string): Promise<void> {
+  accept(await setupRequest(username, password, code));
+}
+
+/** 改当前登录账号的密码；现在的密码不对时抛出 HttpError。登录态不变 */
+export async function changePassword(current: string, next: string): Promise<void> {
+  await changePasswordRequest(current, next);
+}
+
 /** 退出登录，并清掉本地的登录态 */
 export async function logout(): Promise<void> {
   try {
@@ -63,5 +82,5 @@ export async function logout(): Promise<void> {
 }
 
 export function useSession() {
-  return { user, loginEnabled, ensureSession, login, logout };
+  return { user, loginEnabled, ensureSession, login, logout, setup, changePassword };
 }

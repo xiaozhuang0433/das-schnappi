@@ -1,8 +1,21 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { fetchRules, fetchTransformRecords, previewTransform } from '@/api/rules';
+import {
+  fetchRules,
+  fetchTransformRecords,
+  previewTransform,
+  setFamilyModels,
+  setRuleOverride,
+} from '@/api/rules';
+import FormDialog from '@/components/FormDialog.vue';
 import RoleList from '@/components/RoleList.vue';
+import ToastStack from '@/components/ToastStack.vue';
+import { useToasts } from '@/composables/useToasts';
 import type { ModelFamily, TransformPreview, TransformRecord, TransformRule } from '@/types/rules';
+import { errorMessage } from '@/utils/error';
+import { joinList, splitList } from '@/utils/list';
+
+const { toasts, toast } = useToasts();
 
 const rules = ref<TransformRule[]>([]);
 const families = ref<ModelFamily[]>([]);
@@ -42,17 +55,13 @@ function familyTitle(id: string): string {
   return familyById.value.get(id)?.title ?? id;
 }
 
-// 配置对一条规则的改写，拼成一句话
-function configNote(rule: TransformRule): string {
+// 在控制台里对一条规则的改写，拼成一句话
+function overrideNote(rule: TransformRule): string {
   const parts: string[] = [];
   if (!rule.enabled) parts.push('已关闭');
   if (rule.models.length) parts.push(`追加 ${rule.models.join('、')}`);
   if (rule.except.length) parts.push(`排除 ${rule.except.join('、')}`);
   return parts.join('，');
-}
-
-function message(err: unknown): string {
-  return err instanceof Error && err.message ? err.message : '加载失败';
 }
 
 // 记录列表里只显示时分秒：都是最近的请求，日期用不上
@@ -69,7 +78,7 @@ async function load(): Promise<void> {
     rules.value = got.rules;
     families.value = got.families;
   } catch (err) {
-    error.value = message(err);
+    error.value = errorMessage(err, '加载失败');
   } finally {
     loading.value = false;
   }
@@ -83,7 +92,7 @@ async function loadRecords(): Promise<void> {
   try {
     records.value = (await fetchTransformRecords()).records;
   } catch (err) {
-    recordsError.value = message(err);
+    recordsError.value = errorMessage(err, '加载失败');
   } finally {
     recordsLoading.value = false;
   }
@@ -109,7 +118,7 @@ async function runPreview(): Promise<void> {
     preview.value = await previewTransform({ model: name, messages: body });
   } catch (err) {
     // 服务端的错误信息已经说明了是哪一步失败（比如哪个参数有问题），原样显示
-    previewError.value = message(err);
+    previewError.value = errorMessage(err, '转换失败');
   } finally {
     previewing.value = false;
   }
@@ -121,6 +130,103 @@ function pickModel(name: string): void {
   void runPreview();
 }
 
+// ---- 在控制台里改规则 ----
+
+// 正在开关的规则。保存期间各个开关都不能点：连点两下会发出去两个互相覆盖的请求
+const toggling = ref('');
+
+// toggleRule 开关一条规则。追加、排除的模型照旧带上去（请求体是完整的覆盖，不是只改一项）
+async function toggleRule(rule: TransformRule): Promise<void> {
+  if (toggling.value) return;
+  toggling.value = rule.id;
+  try {
+    replaceRule(await setRuleOverride(rule.id, { disabled: rule.enabled, models: rule.models, except: rule.except }));
+    toast(rule.enabled ? `已关闭「${rule.title}」，立即生效` : `已启用「${rule.title}」，立即生效`);
+    await runPreview();
+  } catch (err) {
+    toast(errorMessage(err, '保存失败，请稍后再试'), 'error');
+  } finally {
+    toggling.value = '';
+  }
+}
+
+function replaceRule(updated: TransformRule): void {
+  rules.value = rules.value.map((rule) => (rule.id === updated.id ? updated : rule));
+}
+
+// 调整一条规则对哪些模型生效
+const scopeOpen = ref(false);
+const scopeRule = ref<TransformRule | null>(null);
+const scopeModels = ref('');
+const scopeExcept = ref('');
+const scopeSaving = ref(false);
+const scopeError = ref('');
+
+function openScope(rule: TransformRule): void {
+  scopeRule.value = rule;
+  scopeModels.value = joinList(rule.models);
+  scopeExcept.value = joinList(rule.except);
+  scopeError.value = '';
+  scopeOpen.value = true;
+}
+
+// saveScope 保存对生效范围的调整；reset 为 true 时恢复默认（两项都清空）
+async function saveScope(reset: boolean): Promise<void> {
+  const rule = scopeRule.value;
+  if (!rule || scopeSaving.value) return;
+  scopeSaving.value = true;
+  scopeError.value = '';
+  try {
+    const updated = await setRuleOverride(rule.id, {
+      disabled: !rule.enabled,
+      models: reset ? [] : splitList(scopeModels.value),
+      except: reset ? [] : splitList(scopeExcept.value),
+    });
+    replaceRule(updated);
+    scopeOpen.value = false;
+    toast(reset ? `「${rule.title}」已恢复默认，立即生效` : `「${rule.title}」的生效范围已保存，立即生效`);
+    await runPreview();
+  } catch (err) {
+    scopeError.value = errorMessage(err, '保存失败，请稍后再试');
+  } finally {
+    scopeSaving.value = false;
+  }
+}
+
+// 把自己的模型归到某个家族名下
+const familyOpen = ref(false);
+const editingFamily = ref<ModelFamily | null>(null);
+const familyModels = ref('');
+const familySaving = ref(false);
+const familyError = ref('');
+
+function openFamily(family: ModelFamily): void {
+  editingFamily.value = family;
+  familyModels.value = joinList(family.custom);
+  familyError.value = '';
+  familyOpen.value = true;
+}
+
+async function saveFamily(): Promise<void> {
+  const family = editingFamily.value;
+  if (!family || familySaving.value) return;
+  familySaving.value = true;
+  familyError.value = '';
+  try {
+    // 一个都不给等于恢复默认
+    const models = splitList(familyModels.value);
+    const updated = await setFamilyModels(family.id, models);
+    families.value = families.value.map((item) => (item.id === updated.id ? updated : item));
+    familyOpen.value = false;
+    toast(models.length ? `已把 ${models.length} 项归到「${family.title}」，立即生效` : `「${family.title}」已恢复默认，立即生效`);
+    await runPreview();
+  } catch (err) {
+    familyError.value = errorMessage(err, '保存失败，请稍后再试');
+  } finally {
+    familySaving.value = false;
+  }
+}
+
 onMounted(load);
 </script>
 
@@ -130,8 +236,8 @@ onMounted(load);
       <div>
         <h1 class="text-lg font-semibold tracking-tight text-slate-900">转换规则</h1>
         <p class="mt-1.5 text-[13px] leading-6 text-slate-500 max-w-[52em]">
-          对话请求在发给上游之前会先经过这些规则，规则按模型家族划定生效范围。关闭规则、给自己的模型划定范围，在
-          <code class="font-mono text-slate-700">config.yaml</code> 的 <code class="font-mono text-slate-700">transform</code> 里配置，修改后重启网关生效。
+          对话请求在发给上游之前会先经过这些规则，规则按模型家族划定生效范围。在这里可以关闭规则、调整它对哪些模型生效，
+          也可以把自己的模型归到某个家族里。改完立即生效，不用重启网关。
         </p>
       </div>
       <button type="button" class="btn btn-secondary" :disabled="loading" @click="load">{{ loading ? '刷新中…' : '刷新' }}</button>
@@ -267,15 +373,8 @@ onMounted(load);
               <div class="min-w-0">
                 <div class="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                   <span class="step-no" aria-hidden="true">{{ index + 1 }}</span>
-                  <h3 class="text-[15px] font-semibold text-slate-900">{{ rule.title }}</h3>
+                  <h3 class="text-[15px] font-semibold text-slate-900" :class="{ 'text-slate-500': !rule.enabled }">{{ rule.title }}</h3>
                   <code class="font-mono text-xs text-slate-500">{{ rule.id }}</code>
-                  <span
-                    class="inline-flex items-center gap-1.5 text-xs font-medium"
-                    :class="rule.enabled ? 'text-emerald-700' : 'text-slate-500'"
-                  >
-                    <span class="w-2 h-2 rounded-full" :class="rule.enabled ? 'bg-emerald-500' : 'bg-slate-400'" aria-hidden="true"></span>
-                    {{ rule.enabled ? '启用' : '已关闭' }}
-                  </span>
                 </div>
                 <p class="mt-2 text-sm leading-6 text-slate-700">{{ rule.description }}</p>
                 <p class="mt-1 text-[13px] leading-6 text-slate-500">
@@ -283,21 +382,49 @@ onMounted(load);
                 </p>
               </div>
 
-              <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 self-center text-[13px] leading-6 md:w-64 md:grid-cols-1 md:gap-y-2">
-                <dt class="text-slate-500">生效范围</dt>
-                <dd class="break-words text-slate-900">
-                  <template v-if="rule.families.length">
-                    <span v-for="(id, i) in rule.families" :key="id">{{ i ? '、' : '' }}{{ familyTitle(id) }}</span>
+              <div class="self-center md:w-64">
+                <dl class="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-[13px] leading-6 md:grid-cols-1 md:gap-y-2">
+                  <dt class="text-slate-500">生效范围</dt>
+                  <dd class="break-words text-slate-900">
+                    <template v-if="rule.families.length">
+                      <span v-for="(id, i) in rule.families" :key="id">{{ i ? '、' : '' }}{{ familyTitle(id) }}</span>
+                    </template>
+                    <template v-else>全部模型</template>
+                  </dd>
+                  <template v-if="rule.configured">
+                    <dt class="text-slate-500">改写</dt>
+                    <dd class="break-words text-slate-900">{{ overrideNote(rule) }}</dd>
                   </template>
-                  <template v-else>全部模型</template>
-                </dd>
-                <template v-if="rule.configured">
-                  <dt class="text-slate-500">配置</dt>
-                  <dd class="break-words text-slate-900">{{ configNote(rule) }}</dd>
-                </template>
-                <dt class="text-slate-500">命中</dt>
-                <dd class="text-slate-900">启动以来改动了 {{ rule.hits }} 个请求</dd>
-              </dl>
+                  <dt class="text-slate-500">命中</dt>
+                  <dd class="text-slate-900">启动以来改动了 {{ rule.hits }} 个请求</dd>
+                </dl>
+
+                <!-- 开关和「调整范围」：改完立即生效 -->
+                <div class="mt-3 flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-t border-slate-100 pt-3">
+                  <button
+                    type="button"
+                    role="switch"
+                    :aria-checked="rule.enabled"
+                    :aria-label="`启用「${rule.title}」`"
+                    :disabled="toggling !== ''"
+                    class="inline-flex items-center gap-2 text-[13px] text-slate-700 disabled:opacity-50"
+                    @click="toggleRule(rule)"
+                  >
+                    <span
+                      class="relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors"
+                      :class="rule.enabled ? 'bg-brand' : 'bg-slate-300'"
+                      aria-hidden="true"
+                    >
+                      <span
+                        class="inline-block h-4 w-4 rounded-full bg-white shadow transform transition-transform"
+                        :class="rule.enabled ? 'translate-x-[18px]' : 'translate-x-0.5'"
+                      ></span>
+                    </span>
+                    <span>{{ rule.enabled ? '启用中' : '已关闭' }}</span>
+                  </button>
+                  <button type="button" class="btn btn-secondary" @click="openScope(rule)">调整范围</button>
+                </div>
+              </div>
             </div>
           </li>
         </ul>
@@ -307,8 +434,8 @@ onMounted(load);
       <section aria-labelledby="families-title">
         <h2 id="families-title" class="text-lg font-semibold tracking-tight text-slate-900">模型家族</h2>
         <p class="mt-1 text-[13px] leading-6 text-slate-500 max-w-[52em]">
-          规则按模型家族划定生效范围。家族从模型名认出来，不分大小写，Ollama 的标签不算在内；认不出的模型只用对全部模型生效的规则。
-          每一家的要求都对照了模型对话模板的原文，模板更新后这里可能过时。
+          规则按模型家族划定生效范围。家族从模型名认出来，不分大小写，Ollama 的标签不算在内；认不出的模型只用对全部模型生效的规则，
+          也可以在下面手动归到某个家族里。每一家的要求都对照了模型对话模板的原文，模板更新后这里可能过时。
         </p>
         <ul class="panel mt-4 divide-y divide-slate-100">
           <li
@@ -334,9 +461,16 @@ onMounted(load);
                 </template>
                 <template v-else>没有</template>
               </p>
-              <div v-if="family.custom.length" class="mt-1 flex flex-wrap items-center gap-1.5 text-slate-600">
-                <span>配置里归到这个家族的模型：</span>
-                <code v-for="pattern in family.custom" :key="pattern" class="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800 break-all">{{ pattern }}</code>
+              <div class="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-slate-600">
+                <template v-if="family.custom.length">
+                  <span>归到这个家族的模型：</span>
+                  <code v-for="pattern in family.custom" :key="pattern" class="rounded-md bg-slate-100 px-1.5 py-0.5 font-mono text-xs text-slate-800 break-all">{{ pattern }}</code>
+                </template>
+                <button
+                  type="button"
+                  class="text-xs font-medium text-brand hover:text-brand-hover transition-colors"
+                  @click="openFamily(family)"
+                >{{ family.custom.length ? '修改' : '把自己的模型归进来' }}</button>
               </div>
               <p class="mt-1 text-slate-400">依据：{{ family.source }}</p>
             </div>
@@ -394,6 +528,85 @@ onMounted(load);
           </ul>
         </div>
       </section>
+
+      <!-- 调整一条规则对哪些模型生效 -->
+      <FormDialog
+        :open="scopeOpen"
+        :title="`调整「${scopeRule?.title ?? ''}」的生效范围`"
+        submit-text="保存"
+        :busy="scopeSaving"
+        :error="scopeError"
+        @cancel="scopeOpen = false"
+        @clear="scopeError = ''"
+        @submit="saveScope(false)"
+      >
+        <div>
+          <label for="scope-models" class="field-label">也应用到这些模型</label>
+          <textarea
+            id="scope-models"
+            v-model="scopeModels"
+            class="field font-mono text-[12.5px] leading-5"
+            rows="3"
+            spellcheck="false"
+            :placeholder="'my-own-model\nacme-chat*'"
+          ></textarea>
+          <p class="field-hint">规则原本范围之外的模型，写在这里也应用它。</p>
+        </div>
+        <div>
+          <label for="scope-except" class="field-label">不应用到这些模型</label>
+          <textarea
+            id="scope-except"
+            v-model="scopeExcept"
+            class="field font-mono text-[12.5px] leading-5"
+            rows="3"
+            spellcheck="false"
+            placeholder="acme-chat-v1"
+          ></textarea>
+          <p class="field-hint">优先于上面一项：写在两边的模型不应用这条规则。</p>
+        </div>
+        <p class="field-hint">
+          每行一项，也可以用逗号或空格分隔；<code class="font-mono text-slate-600">*</code> 匹配任意一段字符，不分大小写。
+          两项都清空再保存，等于恢复默认。
+        </p>
+        <template #actions>
+          <button v-if="scopeRule?.configured" type="button" class="btn btn-ghost-danger" :disabled="scopeSaving" @click="saveScope(true)">
+            恢复默认
+          </button>
+        </template>
+      </FormDialog>
+
+      <!-- 把自己的模型归到某个家族名下 -->
+      <FormDialog
+        :open="familyOpen"
+        :title="`归到「${editingFamily?.title ?? ''}」名下的模型`"
+        submit-text="保存"
+        :busy="familySaving"
+        :error="familyError"
+        @cancel="familyOpen = false"
+        @clear="familyError = ''"
+        @submit="saveFamily"
+      >
+        <p class="text-[13px] leading-6 text-slate-600">
+          自己微调的模型，或者从名字认不出家族的模型，写在这里就按这个家族的规则处理。从模型名本来就认得出的不用写。
+        </p>
+        <div>
+          <label for="family-models" class="field-label">模型</label>
+          <textarea
+            id="family-models"
+            v-model="familyModels"
+            class="field font-mono text-[12.5px] leading-5"
+            rows="4"
+            spellcheck="false"
+            :placeholder="'my-qwen-ft*\nacme-chat'"
+          ></textarea>
+          <p class="field-hint">
+            每行一项，也可以用逗号或空格分隔；<code class="font-mono text-slate-600">*</code> 匹配任意一段字符，不分大小写。
+            全部清空再保存，等于恢复默认。
+          </p>
+        </div>
+      </FormDialog>
     </template>
+
+    <ToastStack :toasts="toasts" />
   </main>
 </template>

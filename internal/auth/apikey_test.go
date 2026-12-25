@@ -89,14 +89,14 @@ func TestNewKeys_RejectsBadConfig(t *testing.T) {
 		keys []APIKey
 		want string
 	}{
-		{"名称为空", []APIKey{{KeyHash: good.KeyHash}}, "name 不能为空"},
-		{"名称只有空格", []APIKey{{Name: "   ", KeyHash: good.KeyHash}}, "name 不能为空"},
+		{"名称为空", []APIKey{{KeyHash: good.KeyHash}}, "名称不能为空"},
+		{"名称只有空格", []APIKey{{Name: "   ", KeyHash: good.KeyHash}}, "名称不能为空"},
 		{"名称过长", []APIKey{{Name: strings.Repeat("长", MaxKeyName+1), KeyHash: good.KeyHash}}, "不能超过"},
-		{"哈希为空", []APIKey{{Name: "laptop"}}, "keyHash 不是合法的 SHA-256 哈希"},
+		{"哈希为空", []APIKey{{Name: "laptop"}}, `第 1 个密钥（name "laptop"）: keyHash 不是合法的 SHA-256 哈希`},
 		{"哈希写成了明文密钥", []APIKey{{Name: "laptop", KeyHash: "sk-0123456789abcdef"}}, "keyHash 不是合法的 SHA-256 哈希"},
 		{"哈希长度不对", []APIKey{{Name: "laptop", KeyHash: good.KeyHash[:60]}}, "keyHash 不是合法的 SHA-256 哈希"},
 		{"哈希不是十六进制", []APIKey{{Name: "laptop", KeyHash: strings.Repeat("z", 64)}}, "keyHash 不是合法的 SHA-256 哈希"},
-		{"名称重复", []APIKey{good, {Name: " laptop ", KeyHash: good.KeyHash}}, `"laptop" 重复`},
+		{"名称重复", []APIKey{good, {Name: " laptop ", KeyHash: good.KeyHash}}, `name "laptop" 重复`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

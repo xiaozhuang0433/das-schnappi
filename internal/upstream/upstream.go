@@ -21,16 +21,16 @@ const (
 // idPattern 限定上游 id 的写法：它会出现在接口地址、路由配置和日志里，只放心的字符才收。
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
 
-// Upstream 是配置里的一个上游。
+// Upstream 是接入网关的一个 AI 服务（上游）。
 type Upstream struct {
 	// ID 是上游在网关内的唯一标识；路由、日志都用它引用这个上游，开始使用后不要再改。
-	ID string `yaml:"id" json:"id"`
+	ID string `json:"id"`
 	// Name 是显示名称，可以留空（留空时直接显示 ID）。
-	Name string `yaml:"name" json:"name"`
+	Name string `json:"name"`
 	// Type 决定用哪个适配器和上游通信，如 ollama。
-	Type string `yaml:"type" json:"type"`
+	Type string `json:"type"`
 	// BaseURL 是上游的根地址，如 http://127.0.0.1:11434。
-	BaseURL string `yaml:"baseUrl" json:"baseUrl"`
+	BaseURL string `json:"baseUrl"`
 }
 
 // DisplayName 是给人看的名字。
@@ -68,6 +68,11 @@ type Status struct {
 
 // ErrNotFound 表示没有这个 id 对应的上游。
 var ErrNotFound = errors.New("上游不存在")
+
+// ValidateOne 检查一个上游的取值：id 的写法、类型是否受支持、地址是否完整。有问题时返回给使用者看的说明。
+func ValidateOne(u Upstream) error {
+	return validate(u)
+}
 
 // validate 检查一个上游的配置取值。
 func validate(u Upstream) error {

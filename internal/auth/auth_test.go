@@ -26,7 +26,7 @@ func mustHash(t *testing.T, password string) string {
 func newManagerWithClock(t *testing.T) (m *Manager, current *time.Time) {
 	t.Helper()
 	start := time.Date(2026, 12, 24, 9, 0, 0, 0, time.UTC)
-	m, err := New(Config{Users: []User{{Username: "alice", PasswordHash: mustHash(t, testPassword)}}})
+	m, err := New([]User{{Username: "alice", PasswordHash: mustHash(t, testPassword)}})
 	if err != nil {
 		t.Fatalf("New() 报错: %v", err)
 	}
@@ -36,11 +36,11 @@ func newManagerWithClock(t *testing.T) (m *Manager, current *time.Time) {
 
 func TestNew(t *testing.T) {
 	hash := mustHash(t, testPassword)
-	m, err := New(Config{Users: []User{
+	m, err := New([]User{
 		{Username: "alice", PasswordHash: hash},
 		{Username: "bob@example.com", PasswordHash: hash},
 		{Username: "c-3po_1", PasswordHash: hash},
-	}})
+	})
 	if err != nil {
 		t.Fatalf("New() 报错: %v", err)
 	}
@@ -53,7 +53,7 @@ func TestNew(t *testing.T) {
 }
 
 func TestNew_NoUsersMeansDisabled(t *testing.T) {
-	m, err := New(Config{})
+	m, err := New(nil)
 	if err != nil {
 		t.Fatalf("没有账号是合法配置，不应报错: %v", err)
 	}
@@ -80,7 +80,7 @@ func TestNew_RejectsBadUsers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := New(Config{Users: []User{tt.user}})
+			_, err := New([]User{tt.user})
 			if err == nil || !strings.Contains(err.Error(), tt.want) {
 				t.Fatalf("错误应指出 %q 有问题，实际: %v", tt.want, err)
 			}
@@ -90,10 +90,10 @@ func TestNew_RejectsBadUsers(t *testing.T) {
 
 func TestNew_RejectsDuplicateUsername(t *testing.T) {
 	hash := mustHash(t, testPassword)
-	_, err := New(Config{Users: []User{
+	_, err := New([]User{
 		{Username: "alice", PasswordHash: hash},
 		{Username: "alice", PasswordHash: hash},
-	}})
+	})
 	if err == nil || !strings.Contains(err.Error(), `"alice" 重复`) {
 		t.Fatalf("用户名重复应报错并指出是谁，实际: %v", err)
 	}
@@ -101,10 +101,10 @@ func TestNew_RejectsDuplicateUsername(t *testing.T) {
 
 func TestNew_ErrorPointsToTheBadEntry(t *testing.T) {
 	hash := mustHash(t, testPassword)
-	_, err := New(Config{Users: []User{
+	_, err := New([]User{
 		{Username: "alice", PasswordHash: hash},
 		{Username: "bob", PasswordHash: "oops"},
-	}})
+	})
 	if err == nil || !strings.Contains(err.Error(), "第 2 个") || !strings.Contains(err.Error(), `"bob"`) {
 		t.Fatalf("错误应指出第几个、哪个账号有问题，实际: %v", err)
 	}

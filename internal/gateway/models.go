@@ -3,6 +3,7 @@ package gateway
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"time"
 
@@ -14,6 +15,7 @@ import (
 const modelCacheTTL = 30 * time.Second
 
 // modelIndex 缓存各上游的模型列表。
+// 上游在控制台里改了地址或类型之后，它原来的缓存作废：拿「取这份列表时上游的地址和类型」和现在的比。
 type modelIndex struct {
 	upstreams *upstream.Manager
 	ttl       time.Duration
@@ -27,6 +29,8 @@ type modelIndex struct {
 type cachedModels struct {
 	models  []upstream.Model
 	fetched time.Time
+	// source 是取这份列表时上游的定义。上游在控制台里改了地址或类型之后，这份缓存就作废。
+	source upstream.Upstream
 }
 
 func newModelIndex(upstreams *upstream.Manager, ttl time.Duration) *modelIndex {
@@ -41,7 +45,15 @@ func newModelIndex(upstreams *upstream.Manager, ttl time.Duration) *modelIndex {
 // List 返回一个上游的模型列表。缓存新鲜时直接用缓存；需要刷新时向上游取一次，
 // 取不到就沿用上一次拿到的列表（上游临时不可用时，已有的模型仍然可以被路由到）。
 func (ix *modelIndex) List(ctx context.Context, id string) ([]upstream.Model, error) {
-	if models, ok := ix.fresh(id); ok {
+	current, ok := ix.upstreams.Get(id)
+	if !ok {
+		// 这个上游已经被删了：连同它的缓存一起
+		ix.mu.Lock()
+		delete(ix.entries, id)
+		ix.mu.Unlock()
+		return nil, fmt.Errorf("%w: %q", upstream.ErrNotFound, id)
+	}
+	if models, ok := ix.fresh(current); ok {
 		return models, nil
 	}
 
@@ -53,27 +65,33 @@ func (ix *modelIndex) List(ctx context.Context, id string) ([]upstream.Model, er
 		ix.mu.Lock()
 		last, had := ix.entries[id]
 		ix.mu.Unlock()
-		if had {
+		// 只沿用「还是这个上游」时取到的列表：地址改了之后，旧地址下的模型不算数
+		if had && sameEndpoint(last.source, current) {
 			return last.models, nil
 		}
 		return nil, err
 	}
 
 	ix.mu.Lock()
-	ix.entries[id] = cachedModels{models: models, fetched: ix.now()}
+	ix.entries[id] = cachedModels{models: models, fetched: ix.now(), source: current}
 	ix.mu.Unlock()
 	return models, nil
 }
 
-// fresh 返回还没过期的缓存；没有或者过期了时 ok 为 false。
-func (ix *modelIndex) fresh(id string) ([]upstream.Model, bool) {
+// fresh 返回还没过期的缓存；没有、过期了，或者上游改过地址时 ok 为 false。
+func (ix *modelIndex) fresh(current upstream.Upstream) ([]upstream.Model, bool) {
 	ix.mu.Lock()
 	defer ix.mu.Unlock()
-	entry, ok := ix.entries[id]
-	if !ok || ix.now().Sub(entry.fetched) >= ix.ttl {
+	entry, ok := ix.entries[current.ID]
+	if !ok || !sameEndpoint(entry.source, current) || ix.now().Sub(entry.fetched) >= ix.ttl {
 		return nil, false
 	}
 	return entry.models, true
+}
+
+// sameEndpoint 判断两个定义指向的是不是同一个上游服务：类型和地址都相同才是。只改显示名称不算变了。
+func sameEndpoint(a, b upstream.Upstream) bool {
+	return a.Type == b.Type && a.BaseURL == b.BaseURL
 }
 
 // ModelEntry 是模型列表里的一项：一个上游提供的一个模型。

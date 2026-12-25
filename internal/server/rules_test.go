@@ -10,8 +10,8 @@ import (
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
+	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
-	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -76,21 +76,21 @@ func TestRules(t *testing.T) {
 
 // 配置里的覆盖要如实反映出来，并且在「试一试」里看得到效果。
 func TestRules_ReflectsConfig(t *testing.T) {
-	tf, err := transform.New(transform.Config{
-		Families: map[string][]string{"qwen": {"acme-chat*"}},
-		Rules: map[string]transform.RuleConfig{
-			"merge-same-role": {Models: []string{"acme-*"}, Except: []string{"acme-v1"}},
-			"system-first":    {Disabled: true},
-		},
+	sv := newSettings(t, func(st *store.Store) {
+		if _, err := st.InsertUpstream(newFakeOllama(t).upstream()); err != nil {
+			t.Fatalf("放入上游: %v", err)
+		}
+		if err := st.PutRuleOverride("merge-same-role", transform.RuleConfig{Models: []string{"acme-*"}, Except: []string{"acme-v1"}}); err != nil {
+			t.Fatalf("放入规则的覆盖: %v", err)
+		}
+		if err := st.PutRuleOverride("system-first", transform.RuleConfig{Disabled: true}); err != nil {
+			t.Fatalf("放入规则的覆盖: %v", err)
+		}
+		if err := st.PutFamilyModels("qwen", []string{"acme-chat*"}); err != nil {
+			t.Fatalf("放入家族的模型: %v", err)
+		}
 	})
-	if err != nil {
-		t.Fatalf("转换规则配置: %v", err)
-	}
-	m, err := upstream.NewManager([]upstream.Upstream{newFakeOllama(t).upstream()})
-	if err != nil {
-		t.Fatalf("上游配置: %v", err)
-	}
-	h := New(Options{Config: config.Default(), Logger: newDiscardLogger(), Web: testWeb, Upstreams: m, Transform: tf}).Handler()
+	h := New(testOptions(sv)).Handler()
 
 	var got rulesBody
 	decodeJSON(t, get(t, h, rulesPath), &got)
@@ -267,13 +267,15 @@ func TestRules_RequireLogin(t *testing.T) {
 	if err != nil {
 		t.Fatalf("生成密码哈希: %v", err)
 	}
-	accounts, err := auth.New(auth.Config{Users: []auth.User{{Username: "alice", PasswordHash: string(hash)}}})
-	if err != nil {
-		t.Fatalf("登录账号: %v", err)
-	}
-	s := newProxyServer(t, newFakeOllama(t))
-	s.auth = accounts
-	h := s.Handler()
+	sv := newSettings(t, func(st *store.Store) {
+		if _, err := st.InsertUpstream(newFakeOllama(t).upstream()); err != nil {
+			t.Fatalf("放入上游: %v", err)
+		}
+		if _, err := st.InsertUser(auth.User{Username: "alice", PasswordHash: string(hash)}); err != nil {
+			t.Fatalf("放入账号: %v", err)
+		}
+	})
+	h := New(testOptions(sv)).Handler()
 
 	requests := []struct {
 		method, target string

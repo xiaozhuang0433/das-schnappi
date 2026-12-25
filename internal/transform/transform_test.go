@@ -481,3 +481,100 @@ func TestTransformer_Concurrent(t *testing.T) {
 		}
 	}
 }
+
+// 在控制台里改了覆盖之后马上生效；命中次数接着算；新配置有问题时什么都不改。
+func TestReload(t *testing.T) {
+	tf := newTransformer(t, Config{})
+	ctx := Context{Model: "qwen2.5:7b"}
+	req := &llm.ChatRequest{Messages: []llm.Message{msg(llm.RoleUser, "你好"), msg(llm.RoleSystem, "指令")}}
+	if changes := tf.Apply(ctx, req); len(changes) != 1 {
+		t.Fatalf("默认配置下应命中 system-first，实际 %+v", changes)
+	}
+
+	// 关掉 system-first
+	if err := tf.Reload(Config{Rules: map[string]RuleConfig{"system-first": {Disabled: true}}}); err != nil {
+		t.Fatalf("Reload() 报错: %v", err)
+	}
+	req = &llm.ChatRequest{Messages: []llm.Message{msg(llm.RoleUser, "你好"), msg(llm.RoleSystem, "指令")}}
+	if changes := tf.Apply(ctx, req); len(changes) != 0 || req.Messages[0].Role != llm.RoleUser {
+		t.Errorf("关掉之后不应再改动请求，实际消息 %+v，改动 %+v", req.Messages, changes)
+	}
+	rules := tf.Rules()
+	if rules[1].Enabled || !rules[1].Configured {
+		t.Errorf("状态应显示为已关闭、配置里写过: %+v", rules[1])
+	}
+
+	// 把一个模型归到 gemma，并把一个模型追加进合并规则
+	cfg := Config{
+		Families: map[string][]string{"gemma": {"acme-*"}},
+		Rules:    map[string]RuleConfig{"merge-same-role": {Models: []string{"team-*"}}},
+	}
+	if err := tf.Reload(cfg); err != nil {
+		t.Fatalf("Reload() 报错: %v", err)
+	}
+	if got := tf.Family("ACME-chat"); got != "gemma" {
+		t.Errorf("归到 gemma 的模型应认作 gemma，实际 %q", got)
+	}
+	for _, model := range []string{"acme-chat", "team-bot"} {
+		req := &llm.ChatRequest{Messages: []llm.Message{msg(llm.RoleUser, "一"), msg(llm.RoleUser, "二")}}
+		if changes := tf.Apply(Context{Model: model}, req); len(changes) != 1 || changes[0].Rule != "merge-same-role" {
+			t.Errorf("模型 %s 应命中合并规则，实际 %+v", model, changes)
+		}
+	}
+
+	// 命中次数：system-first 1 次，merge-same-role 2 次，跨了两次重新加载
+	hits := map[string]int64{}
+	for _, r := range tf.Rules() {
+		hits[r.ID] = r.Hits
+	}
+	if !reflect.DeepEqual(hits, map[string]int64{"developer-to-system": 0, "system-first": 1, "merge-same-role": 2}) {
+		t.Errorf("命中次数应跨重新加载保留: %v", hits)
+	}
+
+	// 新配置有问题时保持原样
+	if err := tf.Reload(Config{Rules: map[string]RuleConfig{"no-such-rule": {}}}); err == nil {
+		t.Fatal("引用了不存在的规则应报错")
+	}
+	if got := tf.Family("acme-chat"); got != "gemma" {
+		t.Errorf("出错之后应保持原来的配置，实际家族 %q", got)
+	}
+	for _, r := range tf.Rules() {
+		if r.ID == "system-first" && !r.Enabled {
+			t.Errorf("出错之后不应改回去：system-first 之前被重新启用了吗？现在应保持启用，实际 %+v", r)
+		}
+	}
+}
+
+// 重新加载和处理请求同时进行：每个请求都按同一组规则转换完，不读到改了一半的状态。
+func TestReload_ConcurrentWithApply(t *testing.T) {
+	tf := newTransformer(t, Config{})
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 200; i++ {
+				if err := tf.Reload(Config{Rules: map[string]RuleConfig{"system-first": {Disabled: i%2 == 0}}}); err != nil {
+					t.Errorf("Reload() 报错: %v", err)
+					return
+				}
+			}
+		}()
+	}
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 200 {
+				req := &llm.ChatRequest{Messages: []llm.Message{msg(llm.RoleUser, "你好"), msg(llm.RoleSystem, "指令")}}
+				tf.Apply(Context{Model: "qwen2.5:7b"}, req)
+				// 不论开关状态如何，第一条要么是 user（没转换），要么是 system（转换了），不能是别的
+				if req.Messages[0].Role != llm.RoleUser && req.Messages[0].Role != llm.RoleSystem {
+					t.Errorf("消息被改坏了: %+v", req.Messages)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}

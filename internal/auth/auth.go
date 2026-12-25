@@ -1,10 +1,12 @@
-// Package auth 负责控制台的登录：账号校验、会话、登录失败次数的限制。
+// Package auth 负责控制台的登录和调用密钥：账号校验、会话、失败次数的限制，以及密钥的生成与校验。
 package auth
 
 import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -36,19 +38,17 @@ var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("das-schnappi 占位密码
 
 // User 是一个可以登录控制台的账号。
 type User struct {
-	Username string `yaml:"username" json:"-"`
-	// PasswordHash 是密码的 bcrypt 哈希，用 `schnappi passwd` 生成。
-	PasswordHash string `yaml:"passwordHash" json:"-"`
-}
-
-// Config 是登录相关的配置。
-type Config struct {
-	// Users 是可以登录控制台的账号；为空表示不启用登录。
-	Users []User `yaml:"users"`
+	Username string
+	// PasswordHash 是密码的 bcrypt 哈希。密码本身不保存，也没法从这里反查出来。
+	PasswordHash string
 }
 
 // Manager 校验账号密码，并管理登录会话。
+//
+// 账号存在数据库里，在控制台里改完立即生效：改了之后调用 ReplaceUsers 换成新的一组，Manager 本身还是同一个，
+// 已经登录的会话不受影响。
 type Manager struct {
+	mu       sync.RWMutex
 	users    map[string]User
 	sessions sessionStore
 	limiter  loginLimiter
@@ -56,38 +56,80 @@ type Manager struct {
 	now func() time.Time
 }
 
-// New 校验账号配置并建立管理器；配置有问题时返回错误，指出是哪一个账号。
-func New(cfg Config) (*Manager, error) {
-	m := &Manager{
-		users: make(map[string]User, len(cfg.Users)),
-		now:   time.Now,
-	}
-	for i, u := range cfg.Users {
-		if err := validateUser(u); err != nil {
-			return nil, fmt.Errorf("auth.users 第 %d 个账号（username %q）: %w", i+1, u.Username, err)
-		}
-		if _, dup := m.users[u.Username]; dup {
-			return nil, fmt.Errorf("auth.users: username %q 重复", u.Username)
-		}
-		m.users[u.Username] = u
+// New 校验账号并建立管理器；有问题时返回错误，指出是哪一个账号。没有账号时不启用登录。
+func New(users []User) (*Manager, error) {
+	m := &Manager{now: time.Now}
+	if err := m.load(users); err != nil {
+		return nil, err
 	}
 	return m, nil
 }
 
-// Enabled 报告是否启用了登录：配置了至少一个账号才算启用。
+// ReplaceUsers 换成另一组账号（在控制台里改了之后）。新的一组有问题时什么都不改，返回错误。
+// 被删掉的账号，它还没过期的会话随之失效。
+func (m *Manager) ReplaceUsers(users []User) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.load(users)
+}
+
+// load 记下一组账号。调用方必须已加锁。
+func (m *Manager) load(users []User) error {
+	next := make(map[string]User, len(users))
+	for i, u := range users {
+		if err := ValidateUsername(u.Username); err != nil {
+			return fmt.Errorf("第 %d 个账号（username %q）: %w", i+1, u.Username, err)
+		}
+		if _, err := bcrypt.Cost([]byte(u.PasswordHash)); err != nil {
+			return fmt.Errorf("第 %d 个账号（username %q）: passwordHash 不是合法的 bcrypt 哈希", i+1, u.Username)
+		}
+		if _, dup := next[u.Username]; dup {
+			return fmt.Errorf("username %q 重复", u.Username)
+		}
+		next[u.Username] = u
+	}
+	m.users = next
+	return nil
+}
+
+// Enabled 报告是否启用了登录：有至少一个账号才算启用。
 func (m *Manager) Enabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return len(m.users) > 0
+}
+
+// Usernames 返回全部账号名，按字母顺序。
+func (m *Manager) Usernames() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	names := make([]string, 0, len(m.users))
+	for name := range m.users {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // Login 校验账号密码，成功时返回新会话的令牌。
 // client 是发起登录的一方（比如 IP），和账号一起用来统计失败次数。
 func (m *Manager) Login(username, password, client string) (string, error) {
+	if err := m.Verify(username, password, client); err != nil {
+		return "", err
+	}
+	return m.sessions.create(username, m.now()), nil
+}
+
+// Verify 只校验账号密码，不建立会话。改密码时用来确认旧密码，失败次数的限制和登录一样。
+func (m *Manager) Verify(username, password, client string) error {
 	now := m.now()
 	if m.limiter.blocked(client, username, now) {
-		return "", ErrTooManyAttempts
+		return ErrTooManyAttempts
 	}
 
+	m.mu.RLock()
 	user, known := m.users[username]
+	m.mu.RUnlock()
 	hash := dummyHash
 	if known {
 		hash = []byte(user.PasswordHash)
@@ -95,20 +137,62 @@ func (m *Manager) Login(username, password, client string) (string, error) {
 	// 账号不存在时也照样比较一遍，见 dummyHash 的说明
 	if len(password) > MaxPasswordLen || bcrypt.CompareHashAndPassword(hash, []byte(password)) != nil {
 		m.limiter.recordFailure(client, username, now)
-		return "", ErrInvalidCredentials
+		return ErrInvalidCredentials
 	}
 	m.limiter.reset(client, username)
-	return m.sessions.create(user.Username, now), nil
+	return nil
 }
 
 // Lookup 返回令牌对应的账号。令牌无效或会话已过期时 ok 为 false；会话有效时顺延它的有效期。
 func (m *Manager) Lookup(token string) (username string, ok bool) {
-	return m.sessions.lookup(token, m.now())
+	username, ok = m.sessions.lookup(token, m.now())
+	if !ok {
+		return "", false
+	}
+	// 账号被删之后，它还没过期的会话也不能再用
+	m.mu.RLock()
+	_, exists := m.users[username]
+	m.mu.RUnlock()
+	if !exists {
+		m.sessions.remove(token)
+		return "", false
+	}
+	return username, true
+}
+
+// RevokeUser 让一个账号已经登录的会话全部失效，令牌为 keep 的那一个除外（keep 为空时一个不留）。
+// 改了这个账号的密码之后用它：改密码常常是因为密码落到了别人手里，对方手里已经登录的会话也要一并作废。
+func (m *Manager) RevokeUser(username, keep string) {
+	m.sessions.revokeUser(username, keep)
+}
+
+// CanTry 报告这个来源现在能不能尝试一项要防暴力破解的操作（初始化网关、改密码等）。
+// action 说明是哪一项，比如 "setup"。
+func (m *Manager) CanTry(client, action string) bool {
+	return !m.limiter.blocked(client, action, m.now())
+}
+
+// FailAttempt 记一次失败，之后达到次数就会被 CanTry 拒绝。
+func (m *Manager) FailAttempt(client, action string) {
+	m.limiter.recordFailure(client, action, m.now())
+}
+
+// ClearAttempts 在成功之后清掉这个来源的失败记录。
+func (m *Manager) ClearAttempts(client, action string) {
+	m.limiter.reset(client, action)
 }
 
 // Logout 让令牌对应的会话立即失效。
 func (m *Manager) Logout(token string) {
 	m.sessions.remove(token)
+}
+
+// ValidateUsername 检查账号名的写法要求，不满足时返回给使用者看的说明。
+func ValidateUsername(username string) error {
+	if !usernamePattern.MatchString(username) {
+		return errors.New("账号只能由字母、数字、. _ @ - 组成，长度 1 到 64 个字符")
+	}
+	return nil
 }
 
 // ValidatePassword 检查密码的长度要求，不满足时返回给使用者看的说明。
@@ -118,16 +202,6 @@ func ValidatePassword(password string) error {
 	}
 	if len(password) > MaxPasswordLen {
 		return fmt.Errorf("密码不能超过 %d 个字节", MaxPasswordLen)
-	}
-	return nil
-}
-
-func validateUser(u User) error {
-	if !usernamePattern.MatchString(u.Username) {
-		return errors.New("username 只能由字母、数字、. _ @ - 组成，长度 1 到 64 个字符")
-	}
-	if _, err := bcrypt.Cost([]byte(u.PasswordHash)); err != nil {
-		return errors.New("passwordHash 不是合法的 bcrypt 哈希（用 schnappi passwd 生成）")
 	}
 	return nil
 }

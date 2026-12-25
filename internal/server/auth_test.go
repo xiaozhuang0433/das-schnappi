@@ -8,7 +8,6 @@ import (
 	"testing"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
-	"golang.org/x/crypto/bcrypt"
 )
 
 const testPassword = "secret-密码"
@@ -16,21 +15,10 @@ const testPassword = "secret-密码"
 // newLoginServer 搭一个服务实例；enabled 为 true 时启用了登录，唯一的账号是 alice。
 func newLoginServer(t *testing.T, enabled bool) *Server {
 	t.Helper()
-	s := newServer(newDiscardLogger())
 	if !enabled {
-		return s
+		return newServer(newDiscardLogger())
 	}
-	// 用最低的计算成本，让测试跑得快
-	hash, err := bcrypt.GenerateFromPassword([]byte(testPassword), bcrypt.MinCost)
-	if err != nil {
-		t.Fatalf("生成密码哈希: %v", err)
-	}
-	m, err := auth.New(auth.Config{Users: []auth.User{{Username: "alice", PasswordHash: string(hash)}}})
-	if err != nil {
-		t.Fatalf("登录账号: %v", err)
-	}
-	s.auth = m
-	return s
+	return New(testOptions(settingsWithUser(t, "alice", testPassword)))
 }
 
 // postJSON 发一个 JSON 的 POST 请求并返回响应；cookies 是要带上的 Cookie。
@@ -211,7 +199,7 @@ func TestLogin_RejectsMalformedRequests(t *testing.T) {
 		{"账号为空", `{"username":"   ","password":"x"}`, nil, http.StatusBadRequest},
 		{"密码为空", `{"username":"alice","password":""}`, nil, http.StatusBadRequest},
 		{"多出没见过的字段", `{"username":"alice","password":"x","admin":true}`, nil, http.StatusBadRequest},
-		{"请求体太大", `{"username":"` + strings.Repeat("a", 5000) + `","password":"x"}`, nil, http.StatusRequestEntityTooLarge},
+		{"请求体太大", `{"username":"` + strings.Repeat("a", 9000) + `","password":"x"}`, nil, http.StatusRequestEntityTooLarge},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

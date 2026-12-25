@@ -10,8 +10,7 @@ import (
 	"testing"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
-	"github.com/xiaozhuang0433/das-schnappi/internal/config"
-	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
+	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -26,26 +25,27 @@ func newTestKey(t *testing.T, name string) (string, auth.APIKey) {
 }
 
 // newKeyedServer 搭一个启用了密钥校验的服务实例：上游指向 f，访问日志写进 logs（不需要看日志时传 nil）。
+// 密钥直接放进数据库，和「在控制台里创建密钥」殊途同归。
 func newKeyedServer(t *testing.T, f *chatOllama, logs *bytes.Buffer, keys ...auth.APIKey) *Server {
 	t.Helper()
 	if logs == nil {
 		logs = &bytes.Buffer{}
 	}
-	m, err := upstream.NewManager([]upstream.Upstream{f.upstream()})
-	if err != nil {
-		t.Fatalf("上游配置: %v", err)
-	}
-	k, err := auth.NewKeys(keys)
-	if err != nil {
-		t.Fatalf("密钥配置: %v", err)
-	}
-	return New(Options{
-		Config:    config.Default(),
-		Logger:    slog.New(slog.NewTextHandler(logs, nil)),
-		Web:       testWeb,
-		Upstreams: m,
-		Keys:      k,
+	sv := newSettings(t, func(st *store.Store) {
+		for _, k := range keys {
+			if _, err := st.InsertAPIKey(k); err != nil {
+				t.Fatalf("放入密钥: %v", err)
+			}
+		}
+		if f != nil {
+			if _, err := st.InsertUpstream(f.upstream()); err != nil {
+				t.Fatalf("放入上游: %v", err)
+			}
+		}
 	})
+	opts := testOptions(sv)
+	opts.Logger = slog.New(slog.NewTextHandler(logs, nil))
+	return New(opts)
 }
 
 // send 发一个带指定请求头的请求并返回响应。
@@ -267,13 +267,15 @@ func TestAPIKey_AndConsoleLoginAreSeparate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("生成密码哈希: %v", err)
 	}
-	accounts, err := auth.New(auth.Config{Users: []auth.User{{Username: "alice", PasswordHash: string(hash)}}})
-	if err != nil {
-		t.Fatalf("登录账号: %v", err)
-	}
-	s := newKeyedServer(t, newFakeOllama(t), nil, cfg)
-	s.auth = accounts
-	h := s.Handler()
+	sv := newSettings(t, func(st *store.Store) {
+		if _, err := st.InsertAPIKey(cfg); err != nil {
+			t.Fatalf("放入密钥: %v", err)
+		}
+		if _, err := st.InsertUser(auth.User{Username: "alice", PasswordHash: string(hash)}); err != nil {
+			t.Fatalf("放入账号: %v", err)
+		}
+	})
+	h := New(testOptions(sv)).Handler()
 
 	// 登录拿到会话
 	rec := send(t, h, http.MethodPost, "/api/auth/login", `{"username":"alice","password":"secret-密码"}`, map[string]string{"Content-Type": "application/json"})

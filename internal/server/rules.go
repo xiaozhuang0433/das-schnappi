@@ -32,7 +32,7 @@ type ruleInfo struct {
 	// Families 限定规则生效的模型家族；空数组表示对全部模型生效。
 	Families []string `json:"families"`
 	Enabled  bool     `json:"enabled"`
-	// Configured 表示配置里写了这条规则。
+	// Configured 表示在控制台里改写过这条规则（和内置的默认范围不一样）。
 	Configured bool     `json:"configured"`
 	Models     []string `json:"models"`
 	Except     []string `json:"except"`
@@ -49,7 +49,7 @@ type familyInfo struct {
 	Source string `json:"source"`
 	// Note 是这些对话模板对消息结构的要求。
 	Note string `json:"note"`
-	// Custom 是配置里归到这个家族名下的模型。
+	// Custom 是在控制台里归到这个家族名下的模型（不算从模型名认出来的那些）。
 	Custom []string `json:"custom"`
 	// Rules 是这个家族的模型会应用的规则，按应用的先后排列。
 	Rules []string `json:"rules"`
@@ -62,24 +62,34 @@ type rulesBody struct {
 
 // handleRules 是 GET /api/v1/rules：有哪些规则、各自对哪些模型生效、现在的状态，以及模型家族的说明。
 func (s *Server) handleRules(w http.ResponseWriter, _ *http.Request) {
+	rules := s.gateway.Rules()
+	families := s.gateway.Families()
 	body := rulesBody{
-		Rules:    make([]ruleInfo, 0),
-		Families: make([]familyInfo, 0),
+		Rules:    make([]ruleInfo, 0, len(rules)),
+		Families: make([]familyInfo, 0, len(families)),
 	}
-	for _, r := range s.gateway.Rules() {
-		body.Rules = append(body.Rules, ruleInfo{
-			ID: r.ID, Title: r.Title, Description: r.Description, Why: r.Why,
-			Families: orEmpty(r.Families), Enabled: r.Enabled, Configured: r.Configured,
-			Models: orEmpty(r.Models), Except: orEmpty(r.Except), Hits: r.Hits,
-		})
+	for _, r := range rules {
+		body.Rules = append(body.Rules, toRuleInfo(r))
 	}
-	for _, f := range s.gateway.Families() {
-		body.Families = append(body.Families, familyInfo{
-			ID: f.ID, Title: f.Title, Examples: orEmpty(f.Examples), Source: f.Source, Note: f.Note,
-			Custom: orEmpty(f.Custom), Rules: orEmpty(f.Rules),
-		})
+	for _, f := range families {
+		body.Families = append(body.Families, toFamilyInfo(f))
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+func toRuleInfo(r transform.RuleInfo) ruleInfo {
+	return ruleInfo{
+		ID: r.ID, Title: r.Title, Description: r.Description, Why: r.Why,
+		Families: orEmpty(r.Families), Enabled: r.Enabled, Configured: r.Configured,
+		Models: orEmpty(r.Models), Except: orEmpty(r.Except), Hits: r.Hits,
+	}
+}
+
+func toFamilyInfo(f transform.FamilyInfo) familyInfo {
+	return familyInfo{
+		ID: f.ID, Title: f.Title, Examples: orEmpty(f.Examples), Source: f.Source, Note: f.Note,
+		Custom: orEmpty(f.Custom), Rules: orEmpty(f.Rules),
+	}
 }
 
 type transformChange struct {

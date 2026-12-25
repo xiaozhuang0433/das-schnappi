@@ -11,6 +11,12 @@ const props = defineProps<{
   refreshSeq: number;
 }>();
 
+// 修改、删除由页面统一处理（要开弹窗、改完重新读列表），卡片只报告是哪一个
+const emit = defineEmits<{
+  edit: [];
+  remove: [];
+}>();
+
 /** 上游类型的显示名；没有登记的类型原样显示类型名 */
 const TYPE_LABELS: Record<string, string> = { ollama: 'Ollama' };
 
@@ -108,13 +114,20 @@ watch(() => props.refreshSeq, check);
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-2 md:justify-end md:self-center">
-        <button type="button" class="btn btn-secondary" :disabled="checking" @click="check">
-          {{ checking ? '检测中…' : '重新检测' }}
-        </button>
-        <button type="button" class="btn btn-secondary" :aria-expanded="showModels" @click="toggleModels">
-          {{ showModels ? '收起模型' : '查看模型' }}
-        </button>
+      <!-- 操作分两行放在右边（窄屏时在信息下面）：四个按钮排成一行会把左边的信息挤得太窄 -->
+      <div class="flex flex-col items-stretch gap-2 md:self-center">
+        <div class="flex flex-wrap items-center gap-2 md:justify-end">
+          <button type="button" class="btn btn-secondary" :disabled="checking" @click="check">
+            {{ checking ? '检测中…' : '重新检测' }}
+          </button>
+          <button type="button" class="btn btn-secondary" :aria-expanded="showModels" @click="toggleModels">
+            {{ showModels ? '收起模型' : '查看模型' }}
+          </button>
+        </div>
+        <div class="flex flex-wrap items-center gap-2 md:justify-end">
+          <button type="button" class="btn btn-secondary" @click="emit('edit')">编辑</button>
+          <button type="button" class="btn btn-ghost-danger" @click="emit('remove')">删除</button>
+        </div>
       </div>
     </div>
 

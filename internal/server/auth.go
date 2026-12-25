@@ -18,13 +18,13 @@ const (
 	sessionCookie = "schnappi_session"
 	// protectedPrefix 下的管理接口必须登录后才能访问。
 	protectedPrefix = "/api/v1/"
-	// loginBodyLimit 是登录、退出请求体的上限：里面只有账号和密码，用不了多大。
-	loginBodyLimit = 4 << 10
+	// jsonBodyLimit 是 JSON 请求体的上限：里面只有名称、地址、密码和模型名的列表，用不了多大。
+	jsonBodyLimit = 8 << 10
 )
 
 // sessionState 是 GET /api/auth/session 的响应，登录成功时也返回它。
 type sessionState struct {
-	// Enabled 表示服务端是否启用了登录（配置了账号才会启用）。
+	// Enabled 表示服务端是否启用了登录（有至少一个账号才会启用）。
 	Enabled bool `json:"enabled"`
 	// Username 是当前登录的账号；没有启用登录或没有登录时为空。
 	Username string `json:"username,omitempty"`
@@ -32,7 +32,7 @@ type sessionState struct {
 
 // loginEnabled 报告是否启用了登录。
 func (s *Server) loginEnabled() bool {
-	return s.auth != nil && s.auth.Enabled()
+	return s.users().Enabled()
 }
 
 // currentUsername 返回请求对应的登录账号；没有有效会话时 ok 为 false。
@@ -44,7 +44,7 @@ func (s *Server) currentUsername(r *http.Request) (string, bool) {
 	if err != nil {
 		return "", false
 	}
-	return s.auth.Lookup(cookie.Value)
+	return s.users().Lookup(cookie.Value)
 }
 
 // handleSession 报告当前的登录状态：没有启用登录时 enabled 为 false；
@@ -65,7 +65,7 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 // handleLogin 校验账号密码，成功时把会话 Cookie 写进响应。
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !s.loginEnabled() {
-		writeJSON(w, http.StatusBadRequest, errorBody{Message: "没有启用登录：配置里没有账号（auth.users）"})
+		writeJSON(w, http.StatusBadRequest, errorBody{Message: "没有启用登录：网关还没有任何账号"})
 		return
 	}
 	var body struct {
@@ -75,19 +75,24 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSONBody(w, r, &body) {
 		return
 	}
-	username, password := strings.TrimSpace(body.Username), body.Password
-	if username == "" || password == "" {
+	username := strings.TrimSpace(body.Username)
+	if username == "" || body.Password == "" {
 		writeJSON(w, http.StatusBadRequest, errorBody{Message: "请输入账号和密码"})
 		return
 	}
+	s.establishSession(w, r, username, body.Password)
+}
 
-	token, err := s.auth.Login(username, password, clientIP(r))
+// establishSession 校验账号密码，成功时下发会话 Cookie 并回当前的登录态；失败时回对应的错误。
+func (s *Server) establishSession(w http.ResponseWriter, r *http.Request, username, password string) {
+	token, err := s.users().Login(username, password, clientIP(r))
 	switch {
 	case errors.Is(err, auth.ErrTooManyAttempts):
 		writeJSON(w, http.StatusTooManyRequests, errorBody{Message: err.Error()})
 	case errors.Is(err, auth.ErrInvalidCredentials):
 		writeJSON(w, http.StatusUnauthorized, errorBody{Message: err.Error()})
 	case err != nil:
+		s.logger.Error("登录时出错", "err", err.Error())
 		writeJSON(w, http.StatusInternalServerError, errorBody{Message: "服务内部错误"})
 	default:
 		http.SetCookie(w, newSessionCookie(r, token, auth.SessionTTL))
@@ -95,10 +100,81 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// setupBody 是 POST /api/auth/setup 的请求体。
+type setupBody struct {
+	Username string `json:"username"`
+	Password string `json:"password"`
+	// Code 是网关第一次启动时写在启动日志里的设置码。
+	Code string `json:"code"`
+}
+
+// handleSetup 是 POST /api/auth/setup：网关还没有任何登录账号时，用启动日志里的设置码创建第一个账号，并登录。
+//
+// 没有账号时控制台不需要登录，谁能打开它谁就能管理网关。创建第一个账号要求设置码，
+// 就只有看得到网关启动日志的人（也就是管得了这台机器的人）能把它变成只有自己能进。
+func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
+	if s.loginEnabled() {
+		writeJSON(w, http.StatusConflict, errorBody{Message: "已经有登录账号了，请登录"})
+		return
+	}
+	var body setupBody
+	if !decodeJSONBody(w, r, &body) {
+		return
+	}
+	username := strings.TrimSpace(body.Username)
+	if err := s.settings.Setup(username, body.Password, body.Code, clientIP(r)); err != nil {
+		s.writeSettingsError(w, r, err)
+		return
+	}
+	s.establishSession(w, r, username, body.Password)
+}
+
+// passwordBody 是 PUT /api/auth/password 的请求体。
+type passwordBody struct {
+	Current string `json:"current"`
+	New     string `json:"new"`
+}
+
+// handleChangePassword 是 PUT /api/auth/password：改当前登录账号的密码，要先给出现在的密码。改完立即生效：
+// 这个账号在别处的登录随之失效，当前这个会话保留。
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	username, ok := s.currentUsername(r)
+	if !ok {
+		writeJSON(w, http.StatusUnauthorized, errorBody{Message: "未登录或登录已失效"})
+		return
+	}
+	var body passwordBody
+	if !decodeJSONBody(w, r, &body) {
+		return
+	}
+	if err := s.users().Verify(username, body.Current, clientIP(r)); err != nil {
+		if errors.Is(err, auth.ErrTooManyAttempts) {
+			writeJSON(w, http.StatusTooManyRequests, errorBody{Message: err.Error()})
+		} else {
+			writeJSON(w, http.StatusUnauthorized, errorBody{Message: "现在的密码不对"})
+		}
+		return
+	}
+	if err := s.settings.SetPassword(username, body.New, username, s.sessionToken(r)); err != nil {
+		s.writeSettingsError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, okBody{OK: true})
+}
+
+// sessionToken 返回请求带来的会话令牌；没有时为空。
+func (s *Server) sessionToken(r *http.Request) string {
+	cookie, err := r.Cookie(sessionCookie)
+	if err != nil {
+		return ""
+	}
+	return cookie.Value
+}
+
 // handleLogout 让当前会话失效，并让浏览器删掉 Cookie。没有登录时调用它也不算错。
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if cookie, err := r.Cookie(sessionCookie); err == nil && s.auth != nil {
-		s.auth.Logout(cookie.Value)
+	if token := s.sessionToken(r); token != "" {
+		s.users().Logout(token)
 	}
 	http.SetCookie(w, newSessionCookie(r, "", -time.Second))
 	writeJSON(w, http.StatusOK, okBody{OK: true})
@@ -145,7 +221,7 @@ func decodeJSONBody(w http.ResponseWriter, r *http.Request, v any) bool {
 		writeJSON(w, http.StatusUnsupportedMediaType, errorBody{Message: "请求必须是 JSON（Content-Type: application/json）"})
 		return false
 	}
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, loginBodyLimit))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, jsonBodyLimit))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		var tooLarge *http.MaxBytesError

@@ -38,8 +38,7 @@ func newUpstreamServer(t *testing.T, handler http.Handler) *Server {
 	if err != nil {
 		t.Fatalf("上游配置: %v", err)
 	}
-	s := newServer(newDiscardLogger())
-	s.upstreams = m
+	s := serverWithUpstreams(t, m)
 	return s
 }
 
@@ -49,8 +48,7 @@ func TestUpstreamList(t *testing.T) {
 	if err != nil {
 		t.Fatalf("上游配置: %v", err)
 	}
-	s := newServer(newDiscardLogger())
-	s.upstreams = m
+	s := serverWithUpstreams(t, m)
 
 	rec := get(t, s.Handler(), upstreamsPath)
 
@@ -77,8 +75,7 @@ func TestUpstreamList_Empty(t *testing.T) {
 func TestUpstreamStatus_Up(t *testing.T) {
 	_, u := fakeOllama(t)
 	m, _ := upstream.NewManager([]upstream.Upstream{u})
-	s := newServer(newDiscardLogger())
-	s.upstreams = m
+	s := serverWithUpstreams(t, m)
 
 	rec := get(t, s.Handler(), upstreamsPath+"/fake-ollama/status")
 
@@ -96,8 +93,7 @@ func TestUpstreamStatus_Down(t *testing.T) {
 	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	closed.Close()
 	m, _ := upstream.NewManager([]upstream.Upstream{{ID: "u1", Type: upstream.TypeOllama, BaseURL: closed.URL}})
-	s := newServer(newDiscardLogger())
-	s.upstreams = m
+	s := serverWithUpstreams(t, m)
 
 	rec := get(t, s.Handler(), upstreamsPath+"/u1/status")
 
@@ -135,8 +131,7 @@ func TestUpstreamStatus_UpstreamMisbehaves(t *testing.T) {
 func TestUpstreamModels(t *testing.T) {
 	_, u := fakeOllama(t)
 	m, _ := upstream.NewManager([]upstream.Upstream{u})
-	s := newServer(newDiscardLogger())
-	s.upstreams = m
+	s := serverWithUpstreams(t, m)
 
 	rec := get(t, s.Handler(), upstreamsPath+"/fake-ollama/models")
 
@@ -186,8 +181,7 @@ func TestUpstream_UnknownID(t *testing.T) {
 func TestUpstreamModels_JSONShape(t *testing.T) {
 	_, u := fakeOllama(t)
 	m, _ := upstream.NewManager([]upstream.Upstream{u})
-	s := newServer(newDiscardLogger())
-	s.upstreams = m
+	s := serverWithUpstreams(t, m)
 
 	rec := get(t, s.Handler(), upstreamsPath+"/fake-ollama/models")
 

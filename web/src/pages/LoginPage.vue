@@ -6,7 +6,7 @@ import { login, useSession } from '@/composables/useSession';
 
 const route = useRoute();
 const router = useRouter();
-const { user } = useSession();
+const { user, loginEnabled, ensureSession } = useSession();
 
 const username = ref('');
 const password = ref('');
@@ -20,10 +20,17 @@ const nextUrl = computed(() => {
   return raw.startsWith('/') && !raw.startsWith('//') ? raw : '/';
 });
 
-onMounted(() => {
+onMounted(async () => {
+  // 直接打开这个页面时还不知道服务端的登录态，先问一次
+  if (loginEnabled.value === null) await ensureSession();
   // 已经登录的人（或者刚从别的页面过来、本地还记着登录态的人）直接送回原来的页面
   if (user.value) {
     void router.replace(nextUrl.value);
+    return;
+  }
+  // 网关里一个账号都没有：登录是关着的，没有账号可登录。先去创建第一个账号
+  if (loginEnabled.value === false) {
+    void router.replace('/accounts');
     return;
   }
   usernameInput.value?.focus();
@@ -57,7 +64,7 @@ async function submit(): Promise<void> {
 
       <form class="panel p-6 sm:p-8" novalidate @submit.prevent="submit">
         <h1 class="text-lg font-semibold tracking-tight text-slate-900">登录控制台</h1>
-        <p class="mt-1.5 text-[13px] leading-6 text-slate-500">用配置文件里 auth.users 下的账号登录。</p>
+        <p class="mt-1.5 text-[13px] leading-6 text-slate-500">用控制台的登录账号登录。忘了密码，请让另一个账号在「登录账号」页里重置。</p>
 
         <div class="mt-6 space-y-4">
           <div>

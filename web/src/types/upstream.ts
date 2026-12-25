@@ -1,10 +1,21 @@
-/** 配置里的一个上游（AI 服务） */
+/** 接入网关的一个 AI 服务（上游） */
 export interface Upstream {
   /** 网关内的唯一标识 */
   id: string;
   /** 显示名称；可能为空，为空时直接显示 id */
   name: string;
   /** 上游类型，决定网关用哪个适配器和它通信，如 ollama */
+  type: string;
+  baseUrl: string;
+  /** ISO 8601 格式 */
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 添加、修改上游时提交的内容。修改时以路径里的 id 为准，这里的 id 不用管 */
+export interface UpstreamInput {
+  id: string;
+  name: string;
   type: string;
   baseUrl: string;
 }

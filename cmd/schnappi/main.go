@@ -11,11 +11,10 @@ import (
 	"os/signal"
 	"syscall"
 
-	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/server"
-	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
-	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
+	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
+	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/web"
 )
 
@@ -33,27 +32,25 @@ func run(args []string) error {
 	// 子命令
 	if len(args) > 0 {
 		switch args[0] {
-		case "passwd":
-			return runPasswd(args[1:])
-		case "apikey":
-			return runAPIKey(args[1:])
+		case "user":
+			return runUser(args[1:])
 		}
 	}
 
 	flags := flag.NewFlagSet("schnappi", flag.ContinueOnError)
-	configPath := flags.String("config", "config.yaml", "配置文件路径（YAML）。文件不存在时只用默认值和环境变量")
+	configPath := flags.String("config", "config.yaml", "启动参数文件（YAML）的路径。文件不存在时只用默认值和环境变量")
 	showVersion := flags.Bool("version", false, "输出版本号后退出")
 	flags.Usage = func() {
 		out := flags.Output()
 		fmt.Fprintln(out, `das-schnappi 是 AI 网关，这个程序是它的服务端。
 
 用法：
-  schnappi [参数]     启动服务
-  schnappi passwd     生成控制台账号的密码哈希（写进配置的 auth.users）
-  schnappi apikey     生成调用方的密钥（哈希写进配置的 apiKeys）
-  schnappi -version   输出版本号
+  schnappi [参数]                启动服务
+  schnappi user set -username 账号   新建一个控制台的登录账号，或者重置它的密码
+  schnappi -version              输出版本号
 
-启动服务的参数：`)
+上游、登录账号、调用密钥、转换规则都存在数据库里，在控制台里配置，改完立即生效、不用重启。
+配置文件里只有下面这几项启动参数：`)
 		flags.PrintDefaults()
 	}
 	if err := flags.Parse(args); err != nil {
@@ -67,6 +64,10 @@ func run(args []string) error {
 		return nil
 	}
 	if flags.NArg() > 0 {
+		switch flags.Arg(0) {
+		case "passwd", "apikey":
+			return fmt.Errorf("%s 子命令已经去掉：登录账号和调用密钥改为在控制台里管理，启动网关后在控制台里添加", flags.Arg(0))
+		}
 		return fmt.Errorf("不认识的参数: %v", flags.Args())
 	}
 
@@ -76,53 +77,22 @@ func run(args []string) error {
 	}
 	logger := newLogger(cfg.Log)
 	if fromFile {
-		logger.Info("已加载配置文件", "path", *configPath)
+		logger.Info("已加载启动参数文件", "path", *configPath)
 	} else {
-		logger.Info("没有找到配置文件，使用默认值和环境变量", "path", *configPath)
+		logger.Info("没有找到启动参数文件，使用默认值和环境变量", "path", *configPath)
 	}
 
-	// 上游配置有问题在这里就报出来，并指出是哪一个
-	upstreams, err := upstream.NewManager(cfg.Upstreams)
+	// 配置存在数据库里：读不进来就不启动，不带着一份残缺的配置运行
+	st, err := store.Open(cfg.DB.Path)
 	if err != nil {
 		return err
 	}
-	logger.Info("已配置的上游", "count", len(cfg.Upstreams))
-
-	// 登录账号：配置了至少一个账号才启用登录
-	accounts, err := auth.New(cfg.Auth)
+	defer st.Close()
+	sv, err := settings.Open(st, logger)
 	if err != nil {
 		return err
 	}
-	if accounts.Enabled() {
-		logger.Info("已启用控制台登录", "accounts", len(cfg.Auth.Users))
-	} else {
-		logger.Warn("没有配置登录账号（auth.users），控制台和管理接口没有鉴权，不要把它暴露到不可信的网络")
-	}
-
-	// 调用密钥：配置了至少一个才启用校验
-	keys, err := auth.NewKeys(cfg.APIKeys)
-	if err != nil {
-		return err
-	}
-	if keys.Enabled() {
-		logger.Info("对话接口已启用密钥校验", "keys", keys.Count())
-	} else {
-		logger.Warn("没有配置调用密钥（apiKeys），对话接口（/v1/…）没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型")
-	}
-
-	// 结构转换的规则：内置规则加上配置里的覆盖
-	transformer, err := transform.New(cfg.Transform)
-	if err != nil {
-		return err
-	}
-	rules := transformer.Rules()
-	var disabled []string
-	for _, rule := range rules {
-		if !rule.Enabled {
-			disabled = append(disabled, rule.ID)
-		}
-	}
-	logger.Info("已加载转换规则", "rules", len(rules), "families", len(transform.Families()), "disabled", disabled)
+	reportConfig(logger, st, sv)
 
 	webFS, err := web.Dist()
 	if err != nil {
@@ -134,15 +104,42 @@ func run(args []string) error {
 	defer stop()
 
 	return server.New(server.Options{
-		Config:    cfg,
-		Logger:    logger,
-		Web:       webFS,
-		Version:   version,
-		Upstreams: upstreams,
-		Auth:      accounts,
-		Keys:      keys,
-		Transform: transformer,
+		Config:   cfg,
+		Logger:   logger,
+		Web:      webFS,
+		Version:  version,
+		Settings: sv,
 	}).Run(ctx)
+}
+
+// reportConfig 在启动时说明运行时配置的概况：从哪里读的、有什么、还缺什么。
+func reportConfig(logger *slog.Logger, st *store.Store, sv *settings.Service) {
+	logger.Info("已从数据库加载配置", "path", st.Path(),
+		"upstreams", len(sv.Upstreams().List()), "accounts", len(sv.Users().Usernames()), "apiKeys", sv.Keys().Count())
+	// 没有任何账号时控制台不需要登录。创建第一个账号要设置码，它只写在这里：看得到启动日志的人才拿得到
+	if sv.NeedsSetup() {
+		level := setupCodeLevel(logger)
+		code, err := sv.SetupCode()
+		if err != nil {
+			logger.Log(context.Background(), level, "生成设置码失败：创建第一个账号之前请重启网关", "err", err.Error())
+		} else {
+			logger.Log(context.Background(), level, "还没有登录账号，控制台不需要登录就能访问，不要把它暴露到不可信的网络",
+				"setupCode", code, "hint", "第一次打开控制台时输入这个设置码创建第一个账号，之后就要登录了")
+		}
+	}
+	if !sv.Keys().Enabled() {
+		logger.Warn("还没有调用密钥，对话接口（/v1/…）没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型",
+			"hint", "在控制台的「调用密钥」页创建")
+	}
+}
+
+// setupCodeLevel 是打印设置码用的级别：平时是 WARN。日志级别设成 error 时 WARN 会被滤掉，
+// 而设置码只在这里出现一次，滤掉了就没办法创建第一个账号，所以这时升到 ERROR，保证它印得出来。
+func setupCodeLevel(logger *slog.Logger) slog.Level {
+	if logger.Enabled(context.Background(), slog.LevelWarn) {
+		return slog.LevelWarn
+	}
+	return slog.LevelError
 }
 
 // newLogger 按配置构造日志器，输出到标准输出。

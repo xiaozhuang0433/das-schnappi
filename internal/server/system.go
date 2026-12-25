@@ -44,6 +44,6 @@ func (s *Server) handleSystemInfo(w http.ResponseWriter, _ *http.Request) {
 		UptimeSeconds: int64(time.Since(s.startedAt).Seconds()),
 		Addr:          s.config.Server.Addr,
 		LogLevel:      s.config.Log.Level,
-		APIKeys:       s.keys.Count(),
+		APIKeys:       s.keys().Count(),
 	})
 }

@@ -13,8 +13,9 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
+	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
+	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
-	"golang.org/x/crypto/bcrypt"
 )
 
 // chatBody 是一份普通的对话请求：system 消息故意放在靠后的位置，让转换规则有的可做。
@@ -94,11 +95,19 @@ func (f *chatOllama) request() map[string]any {
 // newProxyServer 搭一个服务实例，它的上游指向 f。
 func newProxyServer(t *testing.T, f *chatOllama) *Server {
 	t.Helper()
-	m, err := upstream.NewManager([]upstream.Upstream{f.upstream()})
-	if err != nil {
-		t.Fatalf("上游配置: %v", err)
-	}
-	return New(Options{Config: config.Default(), Logger: newDiscardLogger(), Web: testWeb, Upstreams: m})
+	return New(testOptions(settingsWithUpstreams(t, f.upstream())))
+}
+
+// settingsWithUpstreams 搭一份带这几个上游的运行时配置（直接放进数据库，不经过管理接口）。
+func settingsWithUpstreams(t *testing.T, list ...upstream.Upstream) *settings.Service {
+	t.Helper()
+	return newSettings(t, func(st *store.Store) {
+		for _, u := range list {
+			if _, err := st.InsertUpstream(u); err != nil {
+				t.Fatalf("放入上游: %v", err)
+			}
+		}
+	})
 }
 
 // postChat 发一个对话请求并返回响应。
@@ -444,17 +453,20 @@ func TestChatCompletions_NoUpstream(t *testing.T) {
 // 数据面的接口不走控制台的登录：调用方用的是另一套鉴权。
 func TestChatCompletions_NotBehindConsoleLogin(t *testing.T) {
 	f := newFakeOllama(t)
-	m, _ := upstream.NewManager([]upstream.Upstream{f.upstream()})
-	hash, _ := bcrypt.GenerateFromPassword([]byte("secret-密码"), bcrypt.MinCost)
-	accounts, _ := auth.New(auth.Config{Users: []auth.User{{Username: "alice", PasswordHash: string(hash)}}})
-	s := New(Options{Config: config.Default(), Logger: newDiscardLogger(), Web: testWeb, Upstreams: m, Auth: accounts})
+	sv := newSettings(t, func(st *store.Store) {
+		if _, err := st.InsertUpstream(f.upstream()); err != nil {
+			t.Fatalf("放入上游: %v", err)
+		}
+		if _, err := st.InsertUser(auth.User{Username: "alice", PasswordHash: testHash(t, "secret-密码")}); err != nil {
+			t.Fatalf("放入账号: %v", err)
+		}
+	})
+	h := New(testOptions(sv)).Handler()
 
-	rec := postChat(t, s.Handler(), chatBody)
-
-	if rec.Code != http.StatusOK {
+	if rec := postChat(t, h, chatBody); rec.Code != http.StatusOK {
 		t.Errorf("没有登录也应能调用对话接口，实际 %d %s", rec.Code, rec.Body)
 	}
-	if rec := get(t, s.Handler(), modelsPath); rec.Code != http.StatusOK {
+	if rec := get(t, h, modelsPath); rec.Code != http.StatusOK {
 		t.Errorf("没有登录也应能读取模型列表，实际 %d %s", rec.Code, rec.Body)
 	}
 }

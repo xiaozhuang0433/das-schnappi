@@ -12,12 +12,12 @@ import (
 const dataPlanePrefix = "/v1/"
 
 // withAPIKey 要求 /v1/ 下的请求带着有效的调用密钥（Authorization: Bearer <密钥>）。
-// 没有配置密钥时不启用校验，直接放行。
+// 一个密钥都没有时不启用校验，直接放行。
 func (s *Server) withAPIKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.keys.Enabled() && strings.HasPrefix(r.URL.Path, dataPlanePrefix) {
+		if s.keys().Enabled() && strings.HasPrefix(r.URL.Path, dataPlanePrefix) {
 			token, form := bearerToken(r)
-			name, ok := s.keys.Identify(token)
+			name, ok := s.keys().Identify(token)
 			if !ok {
 				writeUnauthorized(w, form)
 				return

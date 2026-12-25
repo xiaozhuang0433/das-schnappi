@@ -151,3 +151,46 @@ func TestDisplayName(t *testing.T) {
 		t.Errorf("没有名称时显示 id，实际 %q", got)
 	}
 }
+
+// 在控制台里增删改上游之后马上生效：新加的能用了，删掉的找不到了；换上的一组不合法时什么都不改。
+func TestManager_Replace(t *testing.T) {
+	a := Upstream{ID: "a", Type: TypeOllama, BaseURL: "http://127.0.0.1:11434"}
+	m, err := NewManager([]Upstream{a})
+	if err != nil {
+		t.Fatalf("NewManager() 报错: %v", err)
+	}
+
+	changed := Upstream{ID: "a", Name: "改名", Type: TypeOllama, BaseURL: "http://10.0.0.1:11434"}
+	b := Upstream{ID: "b", Type: TypeOllama, BaseURL: "http://10.0.0.2:11434"}
+	if err := m.Replace([]Upstream{changed, b}); err != nil {
+		t.Fatalf("Replace() 报错: %v", err)
+	}
+	if got, ok := m.Get("a"); !ok || got != changed {
+		t.Errorf("改过的上游应立即生效，实际 %+v（存在: %v）", got, ok)
+	}
+	list := m.List()
+	if len(list) != 2 || list[0].ID != "a" || list[1].ID != "b" {
+		t.Errorf("新的一组 = %+v", list)
+	}
+
+	if err := m.Replace([]Upstream{b, {ID: "b", Type: TypeOllama, BaseURL: "http://x:1"}}); err == nil {
+		t.Fatal("id 重复的一组应报错")
+	}
+	if err := m.Replace([]Upstream{b, {ID: "c", Type: "nope", BaseURL: "http://x:1"}}); err == nil {
+		t.Fatal("类型不认识的一组应报错")
+	}
+	if list := m.List(); len(list) != 2 {
+		t.Errorf("出错之后应保持原来的那组，实际 %+v", list)
+	}
+
+	// 全部删掉：一个上游都没有了
+	if err := m.Replace(nil); err != nil {
+		t.Fatalf("Replace(nil) 报错: %v", err)
+	}
+	if _, ok := m.Get("a"); ok {
+		t.Error("删掉的上游不应当再找得到")
+	}
+	if list := m.List(); list == nil || len(list) != 0 {
+		t.Errorf("没有上游时应返回空列表而不是 nil，实际 %#v", list)
+	}
+}

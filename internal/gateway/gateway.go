@@ -221,7 +221,7 @@ func (s *Service) resolve(ctx context.Context, model string) (Target, error) {
 	list := s.upstreams.List()
 	switch len(list) {
 	case 0:
-		return Target{}, llm.NewError(http.StatusServiceUnavailable, llm.TypeServer, "no_upstream", "网关还没有配置上游")
+		return Target{}, llm.NewError(http.StatusServiceUnavailable, llm.TypeServer, "no_upstream", "网关还没有添加上游")
 	case 1:
 		// 只有一个上游时直接交给它，模型名原样传过去：模型存不存在由上游自己说了算
 		return Target{Upstream: list[0], Model: model}, nil

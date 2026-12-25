@@ -1,11 +1,5 @@
 <script setup lang="ts">
-export type ToastType = 'info' | 'success' | 'error';
-
-export interface ToastItem {
-  id: number;
-  text: string;
-  type: ToastType;
-}
+import type { ToastItem, ToastType } from '@/types/toast';
 
 const TOAST_TONE: Record<ToastType, string> = {
   info: 'bg-slate-900 text-white',

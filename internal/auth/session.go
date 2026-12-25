@@ -61,6 +61,17 @@ func (s *sessionStore) remove(token string) {
 	delete(s.sessions, token)
 }
 
+// revokeUser 让一个账号的会话全部失效，令牌为 keep 的那一个除外。
+func (s *sessionStore) revokeUser(username, keep string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for token, sess := range s.sessions {
+		if sess.username == username && token != keep {
+			delete(s.sessions, token)
+		}
+	}
+}
+
 // pruneLocked 清掉已经过期的会话。调用方必须已加锁。
 func (s *sessionStore) pruneLocked(now time.Time) {
 	for token, sess := range s.sessions {

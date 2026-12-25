@@ -26,7 +26,7 @@ export const TOP_NAV: NavItem[] = [
     label: '上游',
     to: '/upstreams',
     icon: 'upstream',
-    description: '查看接入网关的 AI 服务：是否连得上、有哪些模型。',
+    description: '接入网关的 AI 服务：在这里添加、修改、删除上游，查看是否连得上、有哪些模型。',
   },
   {
     key: 'routes',
@@ -41,6 +41,21 @@ export const TOP_NAV: NavItem[] = [
     label: '转换规则',
     to: '/rules',
     icon: 'rules',
-    description: '查看消息体结构转换规则：对哪些模型生效、每次请求命中了哪些规则，还能拿一个请求试一试。',
+    description:
+      '对话请求发给上游之前的消息体结构转换规则：可以关闭规则、调整对哪些模型生效，还能拿一个请求试一试。',
+  },
+  {
+    key: 'keys',
+    label: '调用密钥',
+    to: '/keys',
+    icon: 'key',
+    description: '调用对话接口（/v1/…）用的密钥：在这里创建、删除，立即生效。',
+  },
+  {
+    key: 'accounts',
+    label: '登录账号',
+    to: '/accounts',
+    icon: 'user',
+    description: '登录控制台用的账号：添加、重置密码、删除，修改自己的密码。',
   },
 ];

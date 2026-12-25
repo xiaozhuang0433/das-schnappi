@@ -12,6 +12,6 @@ bin/
 data/
 *.log
 
-# 本地配置（可能含上游的密钥）；示例见 config.example.yaml
+# 本地的启动参数文件；示例见 config.example.yaml（其余的配置存在上面 data/ 下的数据库里，同样不提交）
 config.yaml
 .env

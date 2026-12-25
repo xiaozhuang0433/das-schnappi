@@ -439,3 +439,70 @@ func TestRulesAndFamilies(t *testing.T) {
 		}
 	}
 }
+
+// 上游在控制台里被改了地址或者被删掉之后，原来缓存的模型列表不能再拿来用。
+func TestModelIndex_FollowsUpstreamChanges(t *testing.T) {
+	old := newTagsServer(t, "old-model")
+	replacement := newTagsServer(t, "new-model")
+	s, models := newService(t, old.upstream("a"))
+	ctx := context.Background()
+
+	if list, _ := models.List(ctx, "a"); len(list) != 1 || list[0].ID != "old-model" {
+		t.Fatalf("应先取到原来的模型列表，实际 %+v", list)
+	}
+
+	// 改地址：缓存还新鲜，但上游已经不是原来那个了，要重新去取
+	if err := s.upstreams.Replace([]upstream.Upstream{replacement.upstream("a")}); err != nil {
+		t.Fatalf("Replace() 报错: %v", err)
+	}
+	if list, _ := models.List(ctx, "a"); len(list) != 1 || list[0].ID != "new-model" {
+		t.Errorf("改了地址之后应取到新地址下的模型，实际 %+v", list)
+	}
+	if replacement.calls.Load() != 1 {
+		t.Errorf("应当只向新地址取一次，实际 %d 次", replacement.calls.Load())
+	}
+	if list, _ := models.List(ctx, "a"); replacement.calls.Load() != 1 || len(list) != 1 {
+		t.Errorf("没再改动时应当沿用缓存，实际请求了 %d 次", replacement.calls.Load())
+	}
+
+	// 只改显示名称：地址没变，缓存照旧可用
+	renamed := replacement.upstream("a")
+	renamed.Name = "改个名字"
+	if err := s.upstreams.Replace([]upstream.Upstream{renamed}); err != nil {
+		t.Fatalf("Replace() 报错: %v", err)
+	}
+	if _, err := models.List(ctx, "a"); err != nil || replacement.calls.Load() != 1 {
+		t.Errorf("只改名字不应重新取模型列表，实际请求了 %d 次（%v）", replacement.calls.Load(), err)
+	}
+
+	// 删掉：找不到了
+	if err := s.upstreams.Replace(nil); err != nil {
+		t.Fatalf("Replace() 报错: %v", err)
+	}
+	if _, err := models.List(ctx, "a"); !errors.Is(err, upstream.ErrNotFound) {
+		t.Errorf("上游删掉之后应返回 ErrNotFound，实际: %v", err)
+	}
+	if entries := len(s.models.entries); entries != 0 {
+		t.Errorf("删掉的上游，它的缓存也应清掉，实际还剩 %d 项", entries)
+	}
+}
+
+// 上游改了地址但新地址连不上：不能拿旧地址下的模型列表充数。
+func TestModelIndex_DoesNotReuseStaleListAfterAddressChange(t *testing.T) {
+	old := newTagsServer(t, "old-model")
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	dead := upstream.Upstream{ID: "a", Type: upstream.TypeOllama, BaseURL: closed.URL}
+	s, models := newService(t, old.upstream("a"))
+	ctx := context.Background()
+
+	if _, err := models.List(ctx, "a"); err != nil {
+		t.Fatalf("先取一次: %v", err)
+	}
+	if err := s.upstreams.Replace([]upstream.Upstream{dead}); err != nil {
+		t.Fatalf("Replace() 报错: %v", err)
+	}
+	if list, err := models.List(ctx, "a"); err == nil {
+		t.Errorf("新地址连不上时应报错，实际拿到了 %+v", list)
+	}
+}

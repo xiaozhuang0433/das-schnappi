@@ -1,6 +1,16 @@
+/** PUT /api/v1/rules/{ruleId} 的请求体：对一条内置规则的覆盖。三项都和默认一样时等于恢复默认 */
+export interface RuleOverride {
+  /** 关闭这条规则 */
+  disabled: boolean;
+  /** 规则原本的范围之外，这些模型也应用这条规则 */
+  models: string[];
+  /** 这些模型不应用这条规则，优先于 models */
+  except: string[];
+}
+
 /** 一条结构转换规则（GET /api/v1/rules） */
 export interface TransformRule {
-  /** 规则标识，配置里用它引用这条规则 */
+  /** 规则标识 */
   id: string;
   /** 给人看的简称 */
   title: string;
@@ -10,13 +20,13 @@ export interface TransformRule {
   why: string;
   /** 只对这些模型家族生效；空数组表示对全部模型生效 */
   families: string[];
-  /** false 表示配置里关闭了这条规则 */
+  /** false 表示这条规则被关闭了 */
   enabled: boolean;
-  /** 配置里写了这条规则 */
+  /** 在控制台里改写过这条规则（和内置的默认范围不一样） */
   configured: boolean;
-  /** 配置里追加的模型：规则原本的范围之外，这些模型也应用这条规则 */
+  /** 追加的模型：规则原本的范围之外，这些模型也应用这条规则 */
   models: string[];
-  /** 配置里排除的模型 */
+  /** 排除的模型，优先于 models */
   except: string[];
   /** 启动以来这条规则实际改动过的请求数（不含「试一试」） */
   hits: number;
@@ -32,7 +42,7 @@ export interface ModelFamily {
   source: string;
   /** 这些对话模板对消息结构的要求 */
   note: string;
-  /** 配置里归到这个家族名下的模型 */
+  /** 在控制台里归到这个家族名下的模型（不算从模型名认出来的那些） */
   custom: string[];
   /** 这个家族的模型会应用的规则，按应用的先后排列 */
   rules: string[];

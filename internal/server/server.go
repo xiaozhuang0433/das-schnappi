@@ -11,11 +11,9 @@ import (
 	"net/http"
 	"time"
 
-	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
 	"github.com/xiaozhuang0433/das-schnappi/internal/gateway"
-	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
-	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
+	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
 )
 
 // shutdownTimeout 是收到退出信号后，等待在途请求处理完的最长时间。
@@ -23,7 +21,7 @@ const shutdownTimeout = 10 * time.Second
 
 // Options 是创建服务所需的依赖。
 type Options struct {
-	// Config 是网关配置：监听地址用于启动服务，监听地址和日志级别展示在系统信息里。
+	// Config 是启动参数：监听地址用于启动服务，监听地址和日志级别展示在系统信息里。
 	Config config.Config
 	// Logger 用于访问日志与运行日志，为 nil 时使用 slog.Default()。
 	Logger *slog.Logger
@@ -31,16 +29,11 @@ type Options struct {
 	Web fs.FS
 	// Version 是网关版本号，原样展示在系统信息里。
 	Version string
-	// Upstreams 是已配置的上游；为 nil 时上游相关的接口按「没有配置上游」处理。
-	Upstreams *upstream.Manager
-	// Auth 是控制台的登录账号；为 nil 或没有账号时不启用登录，管理接口不需要登录就能访问。
-	Auth *auth.Manager
-	// Gateway 负责把对话请求转发给上游；为 nil 时按 Upstreams 自动建立。
+	// Settings 是运行时的配置：上游、登录账号、调用密钥、转换规则。为 nil 时是一份空的只读配置（没有任何上游、
+	// 账号和密钥，改动一律报错），只在测试里用。
+	Settings *settings.Service
+	// Gateway 负责把对话请求转发给上游；为 nil 时按 Settings 里的上游和规则自动建立。
 	Gateway *gateway.Service
-	// Transform 是结构转换用的规则；为 nil 时只用内置规则、不带配置里的覆盖。Gateway 不为 nil 时以它自带的为准。
-	Transform *transform.Transformer
-	// Keys 是调用方的密钥；为 nil 或没有密钥时不启用校验，对话接口不需要密钥就能调用。
-	Keys *auth.Keys
 }
 
 // Server 是一个可运行的 HTTP 服务实例。
@@ -50,10 +43,8 @@ type Server struct {
 	handler   http.Handler
 	version   string
 	startedAt time.Time
-	upstreams *upstream.Manager
-	auth      *auth.Manager
+	settings  *settings.Service
 	gateway   *gateway.Service
-	keys      *auth.Keys
 }
 
 // New 创建服务实例；路由与中间件在这里装配。
@@ -62,10 +53,10 @@ func New(opts Options) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	upstreams := opts.Upstreams
-	if upstreams == nil {
-		// 传一个空列表构造不会失败
-		upstreams, _ = upstream.NewManager(nil)
+	sv := opts.Settings
+	if sv == nil {
+		// 没有给出配置时用一份空的只读配置，构造它不会出错
+		sv, _ = settings.Open(nil, logger)
 	}
 
 	s := &Server{
@@ -73,13 +64,11 @@ func New(opts Options) *Server {
 		logger:    logger,
 		version:   opts.Version,
 		startedAt: time.Now(),
-		upstreams: upstreams,
-		auth:      opts.Auth,
+		settings:  sv,
 		gateway:   opts.Gateway,
-		keys:      opts.Keys,
 	}
 	if s.gateway == nil {
-		s.gateway = gateway.New(upstreams, opts.Transform)
+		s.gateway = gateway.New(sv.Upstreams(), sv.Transform())
 	}
 
 	mux := http.NewServeMux()
@@ -89,6 +78,9 @@ func New(opts Options) *Server {
 	mux.HandleFunc("GET /api/auth/session", s.handleSession)
 	mux.HandleFunc("POST /api/auth/login", s.handleLogin)
 	mux.HandleFunc("POST /api/auth/logout", s.handleLogout)
+	// 第一次启动时创建第一个账号；登录之后改自己的密码
+	mux.HandleFunc("POST /api/auth/setup", s.handleSetup)
+	mux.HandleFunc("PUT /api/auth/password", s.handleChangePassword)
 	// 数据面：OpenAI 兼容的对话接口和模型列表，挂在根路径的 /v1 下
 	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
@@ -97,6 +89,19 @@ func New(opts Options) *Server {
 	mux.HandleFunc("GET "+upstreamsPath, s.handleUpstreamList)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/status", s.handleUpstreamStatus)
 	mux.HandleFunc("GET "+upstreamsPath+"/{id}/models", s.handleUpstreamModels)
+	// 在控制台里管理配置。改完立即生效，不需要重启
+	mux.HandleFunc("POST "+upstreamsPath, s.handleUpstreamAdd)
+	mux.HandleFunc("PUT "+upstreamsPath+"/{id}", s.handleUpstreamUpdate)
+	mux.HandleFunc("DELETE "+upstreamsPath+"/{id}", s.handleUpstreamDelete)
+	mux.HandleFunc("GET "+usersPath, s.handleUserList)
+	mux.HandleFunc("POST "+usersPath, s.handleUserAdd)
+	mux.HandleFunc("PUT "+usersPath+"/{username}", s.handleUserPassword)
+	mux.HandleFunc("DELETE "+usersPath+"/{username}", s.handleUserDelete)
+	mux.HandleFunc("GET "+apiKeysPath, s.handleAPIKeyList)
+	mux.HandleFunc("POST "+apiKeysPath, s.handleAPIKeyCreate)
+	mux.HandleFunc("DELETE "+apiKeysPath+"/{id}", s.handleAPIKeyDelete)
+	mux.HandleFunc("PUT "+rulesPath+"/{ruleId}", s.handleRuleOverride)
+	mux.HandleFunc("PUT "+rulesPath+"/families/{familyId}", s.handleFamilyModels)
 	// 结构转换：规则库、试一试、最近的转换记录
 	mux.HandleFunc("GET "+rulesPath, s.handleRules)
 	mux.HandleFunc("POST "+rulesPreviewPath, s.handleRulesPreview)
@@ -108,7 +113,8 @@ func New(opts Options) *Server {
 	// 注册之后比这条更具体，自然优先
 	mux.Handle("/", spaHandler(opts.Web))
 
-	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话（管理接口）→ 校验调用密钥（对话接口）→ 路由
+	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话（管理接口）→ 校验调用密钥（对话接口）→ 路由。
+	// 改配置的接口都在 /api/v1 下，所以也在这条链里：要求登录、拒绝跨站的写请求
 	s.handler = s.withLogging(s.withRecovery(withSameOrigin(s.withLogin(s.withAPIKey(mux)))))
 	return s
 }

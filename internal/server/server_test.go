@@ -10,12 +10,18 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
 	"time"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
+	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
+	"github.com/xiaozhuang0433/das-schnappi/internal/store"
+	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
+	"golang.org/x/crypto/bcrypt"
 )
 
 // testWeb 是一份最小的前端构建产物：入口页、带哈希的脚本、静态文件各一个。
@@ -27,15 +33,80 @@ var testWeb = fstest.MapFS{
 
 // newServer 搭一个服务实例：日志写进 logger，前端产物用 testWeb。
 func newServer(logger *slog.Logger) *Server {
-	return New(Options{
+	opts := testOptions(nil)
+	opts.Logger = logger
+	return New(opts)
+}
+
+// testOptions 是搭服务实例时公用的几项。
+func testOptions(sv *settings.Service) Options {
+	return Options{
 		Config: config.Config{
 			Server: config.ServerConfig{Addr: "127.0.0.1:0"},
 			Log:    config.LogConfig{Level: "error", Format: config.FormatText},
 		},
-		Logger:  logger,
-		Web:     testWeb,
-		Version: "test-version",
+		Logger:   newDiscardLogger(),
+		Web:      testWeb,
+		Version:  "test-version",
+		Settings: sv,
+	}
+}
+
+// newSettings 搭一份存在临时数据库里的运行时配置。prepare 在配置生效之前直接往数据库里写东西：
+// 测试里用它放入低强度的密码哈希（省得每个账号都慢慢算），或者直接摆好各种配置。
+func newSettings(t *testing.T, prepare func(st *store.Store)) *settings.Service {
+	t.Helper()
+	return newSettingsLogged(t, newDiscardLogger(), prepare)
+}
+
+// newSettingsLogged 和 newSettings 一样，只是把配置改动时的日志写进 logger。
+func newSettingsLogged(t *testing.T, logger *slog.Logger, prepare func(st *store.Store)) *settings.Service {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "gw.db"))
+	if err != nil {
+		t.Fatalf("打开数据库: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	if prepare != nil {
+		prepare(st)
+	}
+	sv, err := settings.Open(st, logger)
+	if err != nil {
+		t.Fatalf("读取配置: %v", err)
+	}
+	return sv
+}
+
+// testHash 给密码算一个最低强度的哈希：登录时校验起来快。
+func testHash(t *testing.T, password string) string {
+	t.Helper()
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.MinCost)
+	if err != nil {
+		t.Fatalf("生成密码哈希: %v", err)
+	}
+	return string(hash)
+}
+
+// settingsWithUser 搭一份启用了登录的运行时配置，唯一的账号是 username。
+func settingsWithUser(t *testing.T, username, password string) *settings.Service {
+	t.Helper()
+	return newSettings(t, func(st *store.Store) {
+		if _, err := st.InsertUser(auth.User{Username: username, PasswordHash: testHash(t, password)}); err != nil {
+			t.Fatalf("放入账号: %v", err)
+		}
 	})
+}
+
+// serverWithUpstreams 搭一个服务实例，它的上游是 m 里的那几个。
+func serverWithUpstreams(t *testing.T, m *upstream.Manager) *Server {
+	t.Helper()
+	sv := newSettings(t, nil)
+	for _, u := range m.List() {
+		if _, err := sv.AddUpstream(settings.UpstreamInput{ID: u.ID, Name: u.Name, Type: u.Type, BaseURL: u.BaseURL}, ""); err != nil {
+			t.Fatalf("放入上游: %v", err)
+		}
+	}
+	return New(testOptions(sv))
 }
 
 // newDiscardLogger 返回一个把日志全部丢弃的 logger。

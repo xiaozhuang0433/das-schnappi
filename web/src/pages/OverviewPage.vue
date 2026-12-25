@@ -9,7 +9,7 @@ import type { SystemInfo } from '@/types/system';
 import { formatTime, formatUptime } from '@/utils/format';
 import { TOP_NAV } from '@/utils/nav';
 
-// loginEnabled 为 false 表示服务端没有配置登录账号
+// loginEnabled 为 false 表示网关里还没有任何登录账号
 const { loginEnabled } = useSession();
 const info = ref<SystemInfo | null>(null);
 const loading = ref(true);
@@ -54,25 +54,26 @@ onMounted(load);
 
 <template>
   <main class="flex-1 w-full max-w-6xl mx-auto px-4 sm:px-6 pt-6 sm:pt-10 pb-12 space-y-10">
-    <!-- 没有启用登录、没有配置调用密钥时各提醒一句：能访问到网关的人都能管理它、调用上游的模型 -->
+    <!-- 还没有登录账号、没有调用密钥时各提醒一句：能访问到网关的人都能管理它、调用上游的模型。点进去就能配上 -->
     <div v-if="loginEnabled === false || apiKeysMissing" class="space-y-3">
       <div
         v-if="loginEnabled === false"
         class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
         role="status"
       >
-        <span class="font-medium">没有启用登录。</span>任何能访问到这个页面的人都能管理网关，只在本机或可信的内网里这样用。
-        要启用，在 <code class="font-mono">config.yaml</code> 的 <code class="font-mono">auth.users</code> 里配置账号，方法见
-        <code class="font-mono">config.example.yaml</code>。
+        <span class="font-medium">还没有登录账号，控制台不需要登录。</span>任何能访问到这个页面的人都能管理网关，只在本机或可信的内网里这样用。
+        <RouterLink to="/accounts" class="font-medium underline underline-offset-2 hover:text-amber-900">创建第一个账号</RouterLink>
+        需要网关启动日志里的设置码，创建之后就要登录了。
       </div>
       <div
         v-if="apiKeysMissing"
         class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
         role="status"
       >
-        <span class="font-medium">对话接口没有鉴权。</span>没有配置调用密钥，任何能访问到网关端口的人都能通过它调用上游的模型，
-        只在本机或可信的内网里这样用。要启用，用 <code class="font-mono">schnappi apikey</code> 生成密钥，
-        把它给出的配置片段写进 <code class="font-mono">config.yaml</code> 的 <code class="font-mono">apiKeys</code>，然后重启网关。
+        <span class="font-medium">对话接口没有鉴权。</span>还没有调用密钥，任何能访问到网关端口的人都能通过它调用上游的模型，
+        只在本机或可信的内网里这样用。在
+        <RouterLink to="/keys" class="font-medium underline underline-offset-2 hover:text-amber-900">调用密钥</RouterLink>
+        页创建一个，立即生效。
       </div>
     </div>
 
@@ -84,7 +85,7 @@ onMounted(load);
           <span v-if="info" class="hidden sm:inline-flex text-xs font-mono text-slate-500 bg-slate-200/70 px-2 py-0.5 rounded-md">{{ info.version }}</span>
         </div>
         <p class="mt-3.5 text-[15px] leading-7 text-slate-600 max-w-[32em]">
-          AI 网关：所有 AI 调用的统一入口。在这里配置上游服务，查看路由与消息体转换规则。
+          AI 网关：所有 AI 调用的统一入口。在这里接入上游服务、管理调用密钥，查看路由与消息体转换规则。
         </p>
       </div>
       <div class="lg:col-span-5">

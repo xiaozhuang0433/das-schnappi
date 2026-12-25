@@ -1,5 +1,7 @@
 import { createRouter, createWebHistory } from 'vue-router';
+import AccountsPage from '@/pages/AccountsPage.vue';
 import AppShell from '@/layouts/AppShell.vue';
+import APIKeysPage from '@/pages/APIKeysPage.vue';
 import LoginPage from '@/pages/LoginPage.vue';
 import ModulePlaceholderPage from '@/pages/ModulePlaceholderPage.vue';
 import NotFoundPage from '@/pages/NotFoundPage.vue';
@@ -61,6 +63,18 @@ export const router = createRouter({
           name: 'rules',
           component: RulesPage,
           meta: { nav: 'rules', title: '转换规则' },
+        },
+        {
+          path: 'keys',
+          name: 'keys',
+          component: APIKeysPage,
+          meta: { nav: 'keys', title: '调用密钥' },
+        },
+        {
+          path: 'accounts',
+          name: 'accounts',
+          component: AccountsPage,
+          meta: { nav: 'accounts', title: '登录账号' },
         },
         ...placeholderRoutes,
         {
