@@ -157,12 +157,11 @@ func (s *Service) plan(ctx context.Context, model string, draw func(n int) int) 
 var chatProviderFor = upstream.ChatProviderFor
 
 // prepare 为一个目标准备一次调用：请求按这个目标那边的模型做结构转换（会就地修改 req），并记一条转换记录。
-// countHits 为 false 时转换不计规则的命中次数。目标的上游不支持对话时返回 *llm.Error，这时请求还没有发出去。
+// countHits 为 false 时转换不计规则的命中次数。目标的上游类型不支持对话时返回 *llm.Error（501），这时请求还没有发出去。
 func (s *Service) prepare(target Target, route string, req *llm.ChatRequest, trace string, countHits bool) (*Call, error) {
 	provider, ok := chatProviderFor(target.Upstream)
 	if !ok {
-		return nil, llm.NewError(500, llm.TypeServer, "unsupported_upstream",
-			fmt.Sprintf("上游 %s 的类型 %s 不支持对话", target.Upstream.ID, target.Upstream.Type))
+		return nil, upstreamUnsupported(target, "对话")
 	}
 	requested := req.Model
 	req.Model = target.Model
@@ -413,6 +412,12 @@ func translateUpstream(err error, target Target) error {
 	}
 	name := target.Upstream.ID
 	switch {
+	case errors.Is(err, upstream.ErrUnsupported):
+		// 这类上游没有这个接口：请求没有发出去。说明的后半句由适配器给（「不支持重排接口」）
+		return &llm.Error{
+			Status: http.StatusNotImplemented, Type: llm.TypeServer, Code: "unsupported_upstream",
+			Message: fmt.Sprintf("上游 %s 的类型 %s %s", name, target.Upstream.Type, ue.Message),
+		}
 	case errors.Is(err, upstream.ErrUnreachable):
 		return &llm.Error{
 			Status: http.StatusBadGateway, Type: llm.TypeUpstream, Code: "upstream_unreachable",
@@ -456,6 +461,13 @@ func translateUpstream(err error, target Target) error {
 		Status: http.StatusBadGateway, Type: llm.TypeUpstream, Code: "upstream_error",
 		Message: fmt.Sprintf("上游 %s 出错（HTTP %d）: %s", name, ue.Status, detail),
 	}
+}
+
+// upstreamUnsupported 是「这个目标的上游不支持某个接口」的错误：这类上游的适配器压根没有这个能力，请求没有发出去。
+// what 是接口在说明文字里的叫法，如「对话」「重排接口」。
+func upstreamUnsupported(target Target, what string) *llm.Error {
+	return llm.NewError(http.StatusNotImplemented, llm.TypeServer, "unsupported_upstream",
+		fmt.Sprintf("上游 %s 的类型 %s 不支持%s", target.Upstream.ID, target.Upstream.Type, what))
 }
 
 // resolve 在模型名没有命中路由时，按模型名选出处理这次请求的上游。

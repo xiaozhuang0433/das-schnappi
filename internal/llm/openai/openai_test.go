@@ -287,6 +287,18 @@ func TestDecodeRelayRequest(t *testing.T) {
 		t.Errorf("没写 stream 应是非流式，实际 %+v, %v", req, err)
 	}
 
+	// 重排：要求有 query 和 documents（至少一条）；top_n、return_documents 这些不解释。不是流式的接口，不看 stream
+	for _, documents := range []string{`["巴黎是法国的首都","今天下雨了"]`, `[{"text":"巴黎是法国的首都"}]`} {
+		req, err := DecodeRelayRequest([]byte(`{"model":"reranker","query":"什么是首都","documents":`+documents+`,"top_n":1,"return_documents":true,"stream":true}`), llm.EndpointRerank)
+		if err != nil {
+			t.Fatalf("documents 为 %s 时不应报错: %v", documents, err)
+		}
+		if req.Endpoint != llm.EndpointRerank || req.Model != "reranker" || req.Stream || string(req.Fields["top_n"]) != "1" ||
+			string(req.Fields["return_documents"]) != "true" {
+			t.Errorf("解析结果不符合预期: %+v", req)
+		}
+	}
+
 	tests := []struct {
 		name     string
 		endpoint llm.Endpoint
@@ -315,6 +327,14 @@ func TestDecodeRelayRequest(t *testing.T) {
 		{"Responses：缺 input", llm.EndpointResponses, `{"model":"m","instructions":"x"}`, "必须提供 input", "input"},
 		{"Responses：input 是 null", llm.EndpointResponses, `{"model":"m","input":null}`, "必须提供 input", "input"},
 		{"Responses：stream 的类型不对", llm.EndpointResponses, `{"model":"m","input":"你好","stream":1}`, "参数 stream 的类型不对", "stream"},
+
+		{"重排：不是 JSON", llm.EndpointRerank, `{model: m}`, "不是合法的 JSON", ""},
+		{"重排：缺 model", llm.EndpointRerank, `{"query":"q","documents":["a"]}`, "必须提供 model", "model"},
+		{"重排：缺 query", llm.EndpointRerank, `{"model":"m","documents":["a"]}`, "必须提供 query", "query"},
+		{"重排：query 不是字符串", llm.EndpointRerank, `{"model":"m","query":["q"],"documents":["a"]}`, "参数 query 的类型不对", "query"},
+		{"重排：缺 documents", llm.EndpointRerank, `{"model":"m","query":"q"}`, "必须提供 documents，至少一条", "documents"},
+		{"重排：documents 是空数组", llm.EndpointRerank, `{"model":"m","query":"q","documents":[]}`, "必须提供 documents，至少一条", "documents"},
+		{"重排：documents 不是数组", llm.EndpointRerank, `{"model":"m","query":"q","documents":"a"}`, "必须提供 documents，至少一条", "documents"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

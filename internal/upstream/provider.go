@@ -38,8 +38,11 @@ func ChatProviderFor(u Upstream) (ChatProvider, bool) {
 }
 
 // RelayProvider 是支持原样转发的上游适配器：向量、文本补全这类接口，网关不解释请求的正文，应答也原样交回。
-// 和对话一样是单独的接口：不是每类上游都有这个能力。
+// 和对话一样是单独的接口：不是每类上游都有这个能力；同一个适配器也不一定有每一个接口（见 Supports）。
 type RelayProvider interface {
+	// Supports 报告这类上游有没有 endpoint 这个接口（比如 Ollama 有向量、没有重排）。
+	// 没有的接口网关不调用 Relay，直接按「上游不支持」回答（501）。
+	Supports(endpoint llm.Endpoint) bool
 	// Relay 把请求发给上游。非流式时把完整的应答体交给 emit 一次；流式时每读到一行交给 emit，读到哪里交到哪里。
 	// 应答是上游的原样应答（入口协议的格式），入口那一层原样交回调用方，网关不解释它。
 	// emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。

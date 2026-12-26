@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
 
@@ -38,12 +37,19 @@ func (p *ollamaProvider) Chat(ctx context.Context, u Upstream, req *llm.ChatRequ
 	return p.post(ctx, u, chatPath, "对话响应", openai.EncodeChatRequest(req, req.Model), req.Stream, dataStream, emit)
 }
 
+// Supports 报告 Ollama 有没有 endpoint 这个接口：relayTargets 里登记了的才有（比如它有向量、没有重排）。
+func (p *ollamaProvider) Supports(endpoint llm.Endpoint) bool {
+	_, ok := relayTargets[endpoint]
+	return ok
+}
+
 // Relay 把向量、文本补全、Responses 这类原样转发的请求发给上游：只把模型名换成上游那边的，其余的原样发过去；
 // 应答交给 emit（入口协议的格式，原样），网关不解释它。出错的分类和 Chat 一样。
+// Ollama 没有登记的接口（比如重排）不发请求，返回 ErrUnsupported；网关平时先问 Supports，走不到这里。
 func (p *ollamaProvider) Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, emit func(chunk []byte) error) error {
 	target, ok := relayTargets[req.Endpoint]
 	if !ok {
-		return fmt.Errorf("没有登记这个接口: %s", req.Endpoint)
+		return &Error{Kind: ErrUnsupported, Message: "不支持" + req.Endpoint.Name()}
 	}
 	return p.post(ctx, u, target.path, target.what, openai.EncodeRelayRequest(req, req.Model), req.Stream, target.format, emit)
 }
@@ -58,6 +64,7 @@ type upstreamTarget struct {
 const chatPath = "/v1/chat/completions"
 
 // relayTargets 是各个原样转发的接口。向量不是流式的，给它配的写法用不到。
+// 重排（/v1/rerank）故意不登记：Ollama 没有这个接口。
 var relayTargets = map[llm.Endpoint]upstreamTarget{
 	llm.EndpointEmbeddings:  {path: "/v1/embeddings", what: "向量响应", format: dataStream},
 	llm.EndpointCompletions: {path: "/v1/completions", what: "补全响应", format: dataStream},

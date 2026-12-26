@@ -13,6 +13,9 @@ const (
 	EndpointCompletions Endpoint = "completions"
 	// EndpointResponses 是 Responses 接口（POST /v1/responses）。
 	EndpointResponses Endpoint = "responses"
+	// EndpointRerank 是重排接口（POST /v1/rerank）。它的写法沿用 Cohere、vLLM 那一派；上游不一定有这个接口，
+	// 没有时按「上游不支持」回答（501）。
+	EndpointRerank Endpoint = "rerank"
 )
 
 // Name 是这个接口在说明文字里的叫法，如「向量」。
@@ -24,8 +27,15 @@ func (e Endpoint) Name() string {
 		return "文本补全"
 	case EndpointResponses:
 		return "Responses"
+	case EndpointRerank:
+		return "重排接口"
 	}
 	return string(e)
+}
+
+// Streams 报告这个接口的应答能不能是流式的。不能的接口不看请求里的 stream，原样带给上游。
+func (e Endpoint) Streams() bool {
+	return e != EndpointEmbeddings && e != EndpointRerank
 }
 
 // RelayRequest 是一次原样转发请求的中间格式。和对话请求一样，网关只看模型名（用来选去处）和 stream；
@@ -35,7 +45,7 @@ type RelayRequest struct {
 	Endpoint Endpoint
 	// Model 是模型名。
 	Model string
-	// Stream 为 true 时上游按流式应答。向量不是流式的，这个字段对它没有意义。
+	// Stream 为 true 时上游按流式应答。不是流式的接口（见 Streams）不看这一项。
 	Stream bool
 	// Fields 是请求里全部的顶层字段，原样保留。
 	Fields map[string]json.RawMessage

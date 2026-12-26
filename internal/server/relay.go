@@ -28,7 +28,14 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	s.relayRequest(w, r, llm.EndpointResponses, maxBody)
 }
 
-// relayRequest 是原样转发的接口（向量、文本补全、Responses）共用的处理过程：读出请求体、解析、交给网关、把应答写给调用方。
+// handleRerank 是 POST /v1/rerank：接收重排请求（写法沿用 Cohere、vLLM 的：query、documents），转发给上游。
+// 网关只看 model、query 和 documents 在不在，top_n、return_documents 这些原样带给上游。
+// 上游没有这个接口时回 501（上游 X 的类型 Y 不支持重排接口）：Ollama 目前就没有。
+func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
+	s.relayRequest(w, r, llm.EndpointRerank, maxBody)
+}
+
+// relayRequest 是原样转发的接口（向量、文本补全、Responses、重排）共用的处理过程：读出请求体、解析、交给网关、把应答写给调用方。
 // limit 是请求体的上限。和对话接口一样，网关只看 model、stream（向量除外）和这个接口必有的一样在不在，其余的参数原样带给上游。
 func (s *Server) relayRequest(w http.ResponseWriter, r *http.Request, endpoint llm.Endpoint, limit int64) {
 	body, err := readBody(w, r, limit)

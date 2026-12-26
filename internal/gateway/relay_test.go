@@ -283,7 +283,7 @@ func TestRelay_UnsupportedUpstreamType(t *testing.T) {
 
 	_, _, err := relayOnce(context.Background(), s, embedReq("m", `"你好"`, nil), "")
 
-	wantError(t, err, http.StatusInternalServerError, "unsupported_upstream")
+	wantError(t, err, http.StatusNotImplemented, "unsupported_upstream")
 	var e *llm.Error
 	if errors.As(err, &e) && !strings.Contains(e.Message, "上游 a 的类型 ollama 不支持向量") {
 		t.Errorf("说明应指出哪个上游不支持这个接口，实际 %q", e.Message)

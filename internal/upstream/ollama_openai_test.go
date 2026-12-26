@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -910,8 +911,9 @@ func TestOllamaProvider_Relay_Errors(t *testing.T) {
 
 		_, err := relayAll(context.Background(), p, u, &llm.RelayRequest{Endpoint: llm.Endpoint("nope"), Model: "m"})
 
-		if err == nil || !strings.Contains(err.Error(), "nope") || errors.As(err, new(*Error)) {
-			t.Errorf("没有登记的接口应在发出去之前报错，实际: %v", err)
+		// 没有登记的接口按「上游不支持」分类，说明里带着是哪个接口
+		if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "nope") {
+			t.Errorf("没有登记的接口应在发出去之前报「上游不支持」，实际: %v", err)
 		}
 	})
 }
@@ -922,6 +924,44 @@ func TestChatProviderFor(t *testing.T) {
 	}
 	if _, ok := ChatProviderFor(Upstream{Type: "nope"}); ok {
 		t.Error("没有登记的类型不应返回对话适配器")
+	}
+}
+
+// Ollama 没有重排接口：不发请求，返回的错误按「上游不支持」分类，说明里带着是哪个接口。
+func TestOllamaProvider_Relay_RerankIsUnsupported(t *testing.T) {
+	calls := new(atomic.Int32)
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "不应收到请求", http.StatusInternalServerError)
+	})
+
+	_, err := relayAll(context.Background(), p, u, &llm.RelayRequest{Endpoint: llm.EndpointRerank, Model: "m"})
+
+	if !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("应返回 ErrUnsupported，实际 %v", err)
+	}
+	var e *Error
+	if !errors.As(err, &e) || e.Message != "不支持重排接口" || e.Kind != ErrUnsupported {
+		t.Errorf("错误不符合预期: %+v", e)
+	}
+	if calls.Load() != 0 {
+		t.Errorf("Ollama 没有这个接口，不应发请求，实际收到 %d 个", calls.Load())
+	}
+}
+
+// Ollama 有哪些原样转发的接口：向量、文本补全、Responses 有，重排没有。
+func TestOllamaProvider_Supports(t *testing.T) {
+	p := &ollamaProvider{}
+	for endpoint, want := range map[llm.Endpoint]bool{
+		llm.EndpointEmbeddings:  true,
+		llm.EndpointCompletions: true,
+		llm.EndpointResponses:   true,
+		llm.EndpointRerank:      false,
+		llm.Endpoint("nope"):    false,
+	} {
+		if got := p.Supports(endpoint); got != want {
+			t.Errorf("Supports(%q) = %v，期望 %v", endpoint, got, want)
+		}
 	}
 }
 

@@ -40,6 +40,7 @@ func TestEndpointName(t *testing.T) {
 		EndpointEmbeddings:  "向量",
 		EndpointCompletions: "文本补全",
 		EndpointResponses:   "Responses",
+		EndpointRerank:      "重排接口",
 		Endpoint("nope"):    "nope",
 		Endpoint(""):        "",
 	}

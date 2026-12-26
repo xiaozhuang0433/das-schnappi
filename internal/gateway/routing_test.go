@@ -1034,7 +1034,7 @@ func TestChat_OnlyUpstreamFailuresFailOver(t *testing.T) {
 
 		_, err := s.Chat(context.Background(), &llm.ChatRequest{Model: "chat", Messages: messages}, "", (&chatOutput{}).emit)
 
-		wantError(t, err, http.StatusInternalServerError, "unsupported_upstream")
+		wantError(t, err, http.StatusNotImplemented, "unsupported_upstream")
 	})
 }
 

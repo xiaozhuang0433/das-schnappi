@@ -7,10 +7,10 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 )
 
-// DecodeRelayRequest 把 OpenAI 格式的向量、文本补全、Responses 请求体解析成中间格式。
+// DecodeRelayRequest 把 OpenAI 格式的向量、文本补全、Responses、重排请求体解析成中间格式。
 //
-// 和对话请求一样，网关只看 model（选去处）、stream（怎么转发应答；向量不是流式的，这一样它不看），
-// 以及这个接口必有的一样在不在：向量和 Responses 是 input，文本补全是 prompt。
+// 和对话请求一样，网关只看 model（选去处）、stream（怎么转发应答；不是流式的接口不看它），
+// 以及这个接口必有的一样在不在：向量和 Responses 是 input，文本补全是 prompt，重排是 query 和 documents。
 // 这些怎么写、其余的参数网关都不解释：原样留在 Fields 里，转发时带给上游，由上游决定支不支持。
 func DecodeRelayRequest(body []byte, endpoint llm.Endpoint) (*llm.RelayRequest, error) {
 	fields, err := decodeObject(body)
@@ -21,7 +21,7 @@ func DecodeRelayRequest(body []byte, endpoint llm.Endpoint) (*llm.RelayRequest, 
 	if req.Model, err = requiredString(fields["model"], "model"); err != nil {
 		return nil, err
 	}
-	if endpoint != llm.EndpointEmbeddings {
+	if endpoint.Streams() {
 		if req.Stream, err = decodeStream(fields["stream"]); err != nil {
 			return nil, err
 		}
@@ -46,6 +46,15 @@ func DecodeRelayRequest(body []byte, endpoint llm.Endpoint) (*llm.RelayRequest, 
 	case llm.EndpointResponses:
 		if raw := fields["input"]; len(raw) == 0 || string(raw) == "null" {
 			return nil, llm.BadParameter("input", "必须提供 input")
+		}
+	case llm.EndpointRerank:
+		// 写法沿用 Cohere、vLLM 的：query 是一段文字，documents 至少一条。top_n、return_documents 这些原样带给上游。
+		if _, err = requiredString(fields["query"], "query"); err != nil {
+			return nil, err
+		}
+		var documents []json.RawMessage
+		if err := json.Unmarshal(fields["documents"], &documents); err != nil || len(documents) == 0 {
+			return nil, llm.BadParameter("documents", "必须提供 documents，至少一条")
 		}
 	}
 	return req, nil

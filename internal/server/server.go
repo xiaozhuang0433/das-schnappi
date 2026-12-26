@@ -86,6 +86,8 @@ func New(opts Options) *Server {
 	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
 	mux.HandleFunc("POST "+completionsPath, s.handleCompletions)
 	mux.HandleFunc("POST "+responsesPath, s.handleResponses)
+	// 重排（写法沿用 Cohere、vLLM 的）。上游没有这个接口时回 501
+	mux.HandleFunc("POST "+rerankPath, s.handleRerank)
 	mux.HandleFunc("POST "+embeddingsPath, s.handleEmbeddings)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
 	// 一个模型的详情。模型名里可以带斜杠，所以写成通配到结尾；它比下面 /v1/ 的兜底具体，优先匹配

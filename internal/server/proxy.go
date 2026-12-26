@@ -19,9 +19,10 @@ const (
 	chatCompletionsPath = "/v1/chat/completions"
 	completionsPath     = "/v1/completions"
 	responsesPath       = "/v1/responses"
+	rerankPath          = "/v1/rerank"
 	embeddingsPath      = "/v1/embeddings"
 	modelsPath          = "/v1/models"
-	// maxBody 是对话、文本补全和 Responses 请求体的上限。消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多。
+	// maxBody 是对话、文本补全、Responses 和重排请求体的上限。消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多。
 	maxBody = 32 << 20
 	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本。
 	maxEmbeddingsBody = 16 << 20

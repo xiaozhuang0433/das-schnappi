@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
@@ -23,6 +22,8 @@ var relayProviderFor = upstream.RelayProviderFor
 // 它的 Target 是第一个真正发出去过的尝试，用来在响应头和日志里说明请求发给了谁。选不出去处时 Call 为 nil。
 //
 // 这类请求没有网关要解释的消息结构：不做结构转换，也不留转换记录，返回的 Call 里只有 Target 有意义。
+//
+// 上游不支持这个接口时（这类上游没有这个能力，比如 Ollama 没有重排）回 501：请求没有发出去，所以排在它后面的目标照样会试。
 func (s *Service) Relay(ctx context.Context, req *llm.RelayRequest, trace string, emit func(*Call, []byte) error) (*Call, error) {
 	p, err := s.plan(ctx, req.Model, s.draw)
 	if err != nil {
@@ -30,10 +31,10 @@ func (s *Service) Relay(ctx context.Context, req *llm.RelayRequest, trace string
 	}
 	return dispatch(ctx, s, p, trace, emit, func(target Target, emit func(*Call, []byte) error) (*Call, bool, error) {
 		provider, ok := relayProviderFor(target.Upstream)
-		if !ok {
-			// 这个目标用不上：换下一个
-			return nil, true, llm.NewError(500, llm.TypeServer, "unsupported_upstream",
-				fmt.Sprintf("上游 %s 的类型 %s 不支持%s", target.Upstream.ID, target.Upstream.Type, req.Endpoint.Name()))
+		if !ok || !provider.Supports(req.Endpoint) {
+			// 这个目标用不上：它的上游类型没有原样转发的能力，或者没有这个接口（比如 Ollama 没有重排）。
+			// 请求没有发出去，换下一个
+			return nil, true, upstreamUnsupported(target, req.Endpoint.Name())
 		}
 		call := &Call{Target: target, relayer: provider}
 		// 改的是副本上的模型名，不动调用方传进来的请求
