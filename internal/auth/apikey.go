@@ -18,7 +18,7 @@ const APIKeyPrefix = "sk-"
 // MaxKeyName 是密钥名称的长度上限（按字符数算）。
 const MaxKeyName = 64
 
-// APIKey 是调用方访问对话接口用的密钥。
+// APIKey 是调用方访问数据面接口（对话、向量）用的密钥。
 // 保存的只是它的哈希，不是密钥本身：数据库文件被读走时，里面的内容不能直接拿去用。
 type APIKey struct {
 	// Name 说明这个密钥给谁、做什么用，出现在访问日志里。

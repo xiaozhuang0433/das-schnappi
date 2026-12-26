@@ -28,12 +28,13 @@ type chatSeen struct {
 	Stream bool
 }
 
-// fakeChat 是一个假的 Ollama 服务：/api/chat 交给 act 应答（没设 act 时正常回答），并记下收到的每个请求；
-// /api/tags 报出 models 里的模型名。
+// fakeChat 是一个假的 Ollama 服务：/api/chat 交给 act 应答（没设 act 时正常回答），/api/embed 交给 embed 应答
+// （没设 embed 时每条输入回一条两维的向量），并记下收到的每个请求；/api/tags 报出 models 里的模型名。
 type fakeChat struct {
 	srv    *httptest.Server
 	models []string
 	act    func(w http.ResponseWriter, r *http.Request, req chatSeen)
+	embed  func(w http.ResponseWriter, inputs []string)
 
 	mu  sync.Mutex
 	got []chatSeen
@@ -59,6 +60,10 @@ func (f *fakeChat) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		b.WriteString(`]}`)
 		_, _ = w.Write([]byte(b.String()))
+		return
+	}
+	if r.URL.Path == "/api/embed" {
+		f.serveEmbed(w, r)
 		return
 	}
 	if r.URL.Path != "/api/chat" {
@@ -100,6 +105,46 @@ func (f *fakeChat) requests() []chatSeen {
 
 func (f *fakeChat) upstream(id string) upstream.Upstream {
 	return upstream.Upstream{ID: id, Type: upstream.TypeOllama, BaseURL: f.srv.URL}
+}
+
+// serveEmbed 应答向量请求，并记下收到的请求。
+func (f *fakeChat) serveEmbed(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Model      string   `json:"model"`
+		Input      []string `json:"input"`
+		Dimensions *int     `json:"dimensions"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "请求体不是 JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	f.got = append(f.got, chatSeen{Model: body.Model})
+	f.mu.Unlock()
+	if f.embed != nil {
+		f.embed(w, body.Input)
+		return
+	}
+	embedReply(w, len(body.Input), 2)
+}
+
+// embedReply 按 Ollama 的写法给 n 条输入各回一条 dim 维的向量（每个数都是 0.1），每条输入算 3 个 token。
+func embedReply(w http.ResponseWriter, n, dim int) {
+	w.Header().Set("Content-Type", "application/json")
+	vectors := make([]string, n)
+	for i := range vectors {
+		vectors[i] = "[" + strings.TrimSuffix(strings.Repeat("0.1,", dim), ",") + "]"
+	}
+	fmt.Fprintf(w, `{"model":"m","embeddings":[%s],"prompt_eval_count":%d}`+"\n", strings.Join(vectors, ","), n*3)
+}
+
+// embedFailWith 让上游的向量接口以某个状态码报错，应答体按 Ollama 的格式。
+func embedFailWith(status int, message string) func(w http.ResponseWriter, inputs []string) {
+	return func(w http.ResponseWriter, _ []string) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, `{"error":%q}`, message)
+	}
 }
 
 // chatReply 按 Ollama 的格式回答一段话：非流式是一个完整的应答，流式是两个分片。

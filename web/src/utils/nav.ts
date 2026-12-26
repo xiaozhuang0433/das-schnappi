@@ -48,7 +48,7 @@ export const TOP_NAV: NavItem[] = [
     label: '调用密钥',
     to: '/keys',
     icon: 'key',
-    description: '调用对话接口（/v1/…）用的密钥：在这里创建、删除，立即生效。',
+    description: '调用对话、向量接口（/v1/…）用的密钥：在这里创建、删除，立即生效。',
   },
   {
     key: 'accounts',

@@ -18,7 +18,7 @@ import (
 type ollamaProvider struct {
 	// client 用于探测、列模型这类很快的管理请求，带超时。
 	client *http.Client
-	// chatClient 用于对话请求：生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
+	// chatClient 用于对话和向量的请求：要等模型加载、生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
 	chatClient *http.Client
 }
 

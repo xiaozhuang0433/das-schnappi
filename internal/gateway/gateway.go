@@ -1,7 +1,7 @@
-// Package gateway 是转发的编排：把一次对话请求交给合适的上游。
+// Package gateway 是转发的编排：把对话、向量这类请求交给合适的上游。
 //
 // 它把几个部分串起来：按模型名选去处（命中路由时是路由的目标，否则直接按模型名找上游）
-// → 消息体的结构转换 → 调用上游的对话适配器。
+// → 消息体的结构转换（只有对话有）→ 调用上游的适配器。向量见 Embed。
 // 这几部分各自不知道对方的存在，换入口协议、加上游类型、加转换规则都只需要改自己那一块。
 package gateway
 
@@ -397,12 +397,18 @@ func (e *emitError) Unwrap() error {
 
 // translate 把上游适配器返回的错误整理成给调用方的错误。
 func (c *Call) translate(err error) error {
+	return translateUpstream(err, c.Target)
+}
+
+// translateUpstream 把上游适配器返回的错误整理成给调用方的错误；target 说明请求发给了谁。
+// 对话和向量共用这一套整理办法。
+func translateUpstream(err error, target Target) error {
 	var ue *upstream.Error
 	if !errors.As(err, &ue) {
 		// 不是上游适配器给的错误：网关内部的问题，不把细节透给调用方
 		return llm.NewError(500, llm.TypeServer, "internal_error", "网关内部错误")
 	}
-	name := c.Target.Upstream.ID
+	name := target.Upstream.ID
 	switch {
 	case errors.Is(err, upstream.ErrUnreachable):
 		return &llm.Error{
@@ -435,7 +441,7 @@ func (c *Call) translate(err error) error {
 	case http.StatusNotFound:
 		return &llm.Error{
 			Status: http.StatusNotFound, Type: llm.TypeInvalidRequest, Param: "model", Code: "model_not_found",
-			Message: fmt.Sprintf("上游 %s 找不到模型 %s: %s", name, c.Target.Model, detail),
+			Message: fmt.Sprintf("上游 %s 找不到模型 %s: %s", name, target.Model, detail),
 		}
 	case http.StatusUnauthorized, http.StatusForbidden:
 		return &llm.Error{

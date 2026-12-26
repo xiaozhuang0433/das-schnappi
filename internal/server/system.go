@@ -25,7 +25,7 @@ type systemInfo struct {
 	// Addr 是实际的监听地址，配置为 ":11435" 时原样返回。
 	Addr     string `json:"addr"`
 	LogLevel string `json:"logLevel"`
-	// APIKeys 是配置了的调用密钥个数；0 表示对话接口没有鉴权。
+	// APIKeys 是配置了的调用密钥个数；0 表示对话和向量接口没有鉴权。
 	APIKeys int `json:"apiKeys"`
 }
 

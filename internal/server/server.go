@@ -1,5 +1,5 @@
 // Package server 是网关的 HTTP 服务：控制台的页面、管理接口和登录，
-// 以及给调用方用的 OpenAI 兼容接口（/v1/…）。
+// 以及给调用方用的 OpenAI 兼容接口（对话、向量、模型列表，/v1/…）。
 package server
 
 import (
@@ -32,7 +32,7 @@ type Options struct {
 	// Settings 是运行时的配置：上游、路由、登录账号、调用密钥、转换规则。为 nil 时是一份空的只读配置（没有任何上游、
 	// 账号和密钥，改动一律报错），只在测试里用。
 	Settings *settings.Service
-	// Gateway 负责把对话请求转发给上游；为 nil 时按 Settings 里的上游、路由和规则自动建立。
+	// Gateway 负责把对话、向量请求转发给上游；为 nil 时按 Settings 里的上游、路由和规则自动建立。
 	Gateway *gateway.Service
 }
 
@@ -82,8 +82,9 @@ func New(opts Options) *Server {
 	// 第一次启动时创建第一个账号；登录之后改自己的密码
 	mux.HandleFunc("POST /api/auth/setup", s.handleSetup)
 	mux.HandleFunc("PUT /api/auth/password", s.handleChangePassword)
-	// 数据面：OpenAI 兼容的对话接口和模型列表，挂在根路径的 /v1 下
+	// 数据面：OpenAI 兼容的对话接口、向量接口和模型列表，挂在根路径的 /v1 下
 	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
+	mux.HandleFunc("POST "+embeddingsPath, s.handleEmbeddings)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
 	// /v1/ 下没有登记的接口：回 OpenAI 格式的 404，不落到控制台页面
 	mux.HandleFunc("/v1/", handleV1NotFound)
@@ -121,7 +122,7 @@ func New(opts Options) *Server {
 	// 注册之后比这条更具体，自然优先
 	mux.Handle("/", spaHandler(opts.Web))
 
-	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话（管理接口）→ 校验调用密钥（对话接口）→ 路由。
+	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话（管理接口）→ 校验调用密钥（数据面接口）→ 路由。
 	// 改配置的接口都在 /api/v1 下，所以也在这条链里：要求登录、拒绝跨站的写请求
 	s.handler = s.withLogging(s.withRecovery(withSameOrigin(s.withLogin(s.withAPIKey(mux)))))
 	return s

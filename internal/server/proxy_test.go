@@ -22,7 +22,7 @@ import (
 // chatBody 是一份普通的对话请求：system 消息故意放在靠后的位置，让转换规则有的可做。
 const chatBody = `{"model":"qwen2.5:7b","messages":[{"role":"user","content":"你好"},{"role":"system","content":"指令"}]}`
 
-// chatOllama 是一个行为像 Ollama 的测试服务：应答 /api/chat 和 /api/tags，并记下最近一次收到的对话请求。
+// chatOllama 是一个行为像 Ollama 的测试服务：应答 /api/chat、/api/embed 和 /api/tags，并记下最近一次收到的对话或向量请求。
 // 请求里的模型名决定它怎么应答：正常模型照常回答；missing 返回 404；rejected 返回 400；
 // broken-stream 流到一半就断开；tools、single-tool、no-tools 是会用工具的模型（见 toolModelReply）。
 type chatOllama struct {
@@ -46,6 +46,17 @@ func newFakeOllama(t *testing.T) *chatOllama {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"models":[{"model":"qwen2.5:7b","details":{"family":"qwen2"}},{"model":"llama3.2:3b","details":{"family":"llama"}}]}`))
+	})
+	mux.HandleFunc("/api/embed", func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		f.mu.Lock()
+		f.last = req
+		f.mu.Unlock()
+		embedModelReply(w, req)
 	})
 	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
 		var req map[string]any

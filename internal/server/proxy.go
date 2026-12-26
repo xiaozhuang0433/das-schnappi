@@ -14,12 +14,16 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 )
 
-// 对话接口（数据面）。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式。
+// 数据面接口。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式。
+// 这里是对话和模型列表；向量接口见 embeddings.go。
 const (
 	chatCompletionsPath = "/v1/chat/completions"
+	embeddingsPath      = "/v1/embeddings"
 	modelsPath          = "/v1/models"
 	// maxChatBody 是对话请求体的上限。目前只支持文本，用不了多大。
 	maxChatBody = 8 << 20
+	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本，比对话请求宽松一些。
+	maxEmbeddingsBody = 16 << 20
 	// statusClientClosedRequest 表示调用方在请求完成之前断开了（沿用 nginx 的写法，只出现在访问日志里）。
 	statusClientClosedRequest = 499
 	// transformHeader 列出这次请求命中的转换规则，让调用方知道请求被改过什么。
@@ -132,13 +136,19 @@ func (s *Server) forwardHeaders(w http.ResponseWriter, call *gateway.Call, reque
 	if call == nil {
 		return
 	}
+	forwardTarget(w, call.Target.Upstream.ID, call.Target.Model)
 	header := w.Header()
-	header.Set(upstreamHeader, call.Target.Upstream.ID)
-	header.Set(modelHeader, call.Target.Model)
 	if ids := ruleIDs(call.Changes); ids != "" {
 		header.Set(transformHeader, ids)
 		s.logger.Debug("已转换请求", "requestId", requestID, "upstream", call.Target.Upstream.ID, "model", call.Target.Model, "changes", details(call.Changes))
 	}
+}
+
+// forwardTarget 写下说明请求去向的两个响应头：交给了哪个上游、在上游那边用的哪个模型名。
+func forwardTarget(w http.ResponseWriter, upstreamID, model string) {
+	header := w.Header()
+	header.Set(upstreamHeader, upstreamID)
+	header.Set(modelHeader, model)
 }
 
 // handleModels 是 GET /v1/models：列出网关对外提供的全部模型，OpenAI 格式。
@@ -171,9 +181,7 @@ func handleV1NotFound(w http.ResponseWriter, r *http.Request) {
 // streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误。
 func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, call *gateway.Call, err error, streaming bool) {
 	if r.Context().Err() != nil {
-		// 调用方已经断开，写什么都没人看；状态码记成 499，访问日志里能看出来
-		w.WriteHeader(statusClientClosedRequest)
-		s.logger.Debug("调用方在请求完成前断开了", "err", errText(err))
+		s.callerGone(w, err)
 		return
 	}
 	if !streaming {
@@ -181,22 +189,41 @@ func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, call *ga
 		s.forwardHeaders(w, call, requestID(r.Context()))
 	}
 
-	status, body := openai.ErrorBody(err)
-	attrs := []any{"status", status, "err", errText(err)}
+	upstreamID, model := "", ""
 	if call != nil {
-		attrs = append(attrs, "upstream", call.Target.Upstream.ID, "model", call.Target.Model)
+		upstreamID, model = call.Target.Upstream.ID, call.Target.Model
+	}
+	status := s.logForwardError(upstreamID, model, err)
+
+	if streaming {
+		_ = (&openai.Encoder{}).Failed(w, err)
+		return
+	}
+	_, body := openai.ErrorBody(err)
+	writeJSON(w, status, body)
+}
+
+// callerGone 处理调用方在请求完成之前断开的情况：写什么都没人看，只把状态码记成 499，访问日志里能看出来。
+func (s *Server) callerGone(w http.ResponseWriter, err error) {
+	w.WriteHeader(statusClientClosedRequest)
+	s.logger.Debug("调用方在请求完成前断开了", "err", errText(err))
+}
+
+// logForwardError 记下一次转发没有成功，返回该给调用方的状态码。
+// 请求本身的问题（4xx）记 debug；网关和上游的问题（5xx）记 error。
+// upstreamID 与 model 说明请求发给了谁；在选去处这一步就出错时都为空。
+func (s *Server) logForwardError(upstreamID, model string, err error) int {
+	status, _ := openai.ErrorBody(err)
+	attrs := []any{"status", status, "err", errText(err)}
+	if upstreamID != "" {
+		attrs = append(attrs, "upstream", upstreamID, "model", model)
 	}
 	if status >= 500 {
 		s.logger.Error("转发失败", attrs...)
 	} else {
 		s.logger.Debug("请求被拒绝", attrs...)
 	}
-
-	if streaming {
-		_ = (&openai.Encoder{}).Failed(w, err)
-		return
-	}
-	writeJSON(w, status, body)
+	return status
 }
 
 func errText(err error) string {
