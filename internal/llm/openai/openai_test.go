@@ -439,6 +439,45 @@ func TestRewriteResponseModel(t *testing.T) {
 	}
 }
 
+// Anthropic 的 Messages 也是「顶层一处、嵌套一处」的写法：流式时模型名在 message_start 事件的 message 对象里。
+func TestRewriteNestedModel(t *testing.T) {
+	body := []byte(`{"id":"msg-1","type":"message","role":"assistant","model":"upstream-model","content":[{"type":"text","text":"你好 <b> & c"}],"stop_reason":"end_turn"}`)
+	want := `{"id":"msg-1","type":"message","role":"assistant","model":"alias","content":[{"type":"text","text":"你好 <b> & c"}],"stop_reason":"end_turn"}`
+	if got := string(RewriteNestedModel(body, "message", "alias")); got != want {
+		t.Errorf("非流式:\n实际 %s\n期望 %s", got, want)
+	}
+
+	event := []byte("event: message_start\ndata: {\"type\": \"message_start\", \"message\": {\"id\": \"msg-1\", \"model\": \"upstream-model\", \"content\": []}}\n")
+	want = "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg-1\",\"model\":\"alias\",\"content\":[]}}\n"
+	if got := string(RewriteNestedModel(event, "message", "alias")); got != want {
+		t.Errorf("流里的事件:\n实际 %q\n期望 %q", got, want)
+	}
+
+	// 没有 message 对象的事件、event: 这一行本身：原样返回，不去动它
+	for _, same := range [][]byte{
+		[]byte("event: content_block_delta\n"),
+		[]byte(`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"model: x"}}`),
+		[]byte(`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens": 3}}`),
+		[]byte("\n"), nil, []byte(`{"broken`), []byte(`"x"`),
+		// message 里的模型名本来就是这个名字
+		[]byte(`{"type":"message_start","message":{"id":"msg-1","model":"alias"}}`),
+	} {
+		if got := RewriteNestedModel(same, "message", "alias"); string(got) != string(same) {
+			t.Errorf("%q 应原样返回，实际 %s", same, got)
+		}
+	}
+	// 顶层没有 model、message 里才有：只换 message 里的
+	got := string(RewriteNestedModel([]byte(`{"type":"message_start","message":{"model":"upstream-model"}}`), "message", "alias"))
+	if want := `{"type":"message_start","message":{"model":"alias"}}`; got != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+	// 两处都有时两处都换
+	got = string(RewriteNestedModel([]byte(`{"type":"x","model":"upstream-model","message":{"model":"upstream-model"}}`), "message", "alias"))
+	if want := `{"type":"x","model":"alias","message":{"model":"alias"}}`; got != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+}
+
 func TestWriteResponsesStreamError(t *testing.T) {
 	var b strings.Builder
 	if err := WriteResponsesStreamError(&b, llm.NewError(502, llm.TypeUpstream, "upstream_error", "上游的流里是一个错误事件: 模型加载失败")); err != nil {

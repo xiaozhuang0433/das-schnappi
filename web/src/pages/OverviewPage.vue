@@ -41,6 +41,7 @@ const rows = computed(() => {
     { label: '版本', value: info.value.version },
     { label: '监听地址', value: info.value.addr },
     { label: '对话接口', value: 'POST /v1/chat/completions' },
+    { label: 'Anthropic 对话接口', value: 'POST /v1/messages' },
     { label: '文本补全接口', value: 'POST /v1/completions' },
     { label: 'Responses 接口', value: 'POST /v1/responses' },
     { label: '向量接口', value: 'POST /v1/embeddings' },

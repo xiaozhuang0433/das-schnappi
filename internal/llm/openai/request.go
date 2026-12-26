@@ -91,46 +91,21 @@ func encodeObject(fields map[string]json.RawMessage) []byte {
 	return out.Bytes()
 }
 
+// 下面三个小工具各入口协议都用得上，实现放在中间格式那个包里。
+
 // decodeObject 把一个请求体解析成「字段名 → 原样的值」。语法错了和「是合法 JSON 但不是对象」分开说。
 func decodeObject(body []byte) (map[string]json.RawMessage, error) {
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(body, &fields); err != nil {
-		var typeErr *json.UnmarshalTypeError
-		if errors.As(err, &typeErr) {
-			return nil, llm.NewError(400, llm.TypeInvalidRequest, "invalid_json", "请求体必须是一个 JSON 对象")
-		}
-		return nil, llm.NewError(400, llm.TypeInvalidRequest, "invalid_json", "请求体不是合法的 JSON: "+err.Error())
-	}
-	if fields == nil {
-		return nil, llm.NewError(400, llm.TypeInvalidRequest, "invalid_json", "请求体必须是一个 JSON 对象")
-	}
-	return fields, nil
+	return llm.DecodeObject(body)
 }
 
 // decodeStream 取 stream：没写、或者写成 null 就是非流式；类型不对时返回错误。
 func decodeStream(raw json.RawMessage) (bool, error) {
-	if len(raw) == 0 || string(raw) == "null" {
-		return false, nil
-	}
-	var stream bool
-	if err := json.Unmarshal(raw, &stream); err != nil {
-		return false, llm.BadParameter("stream", "参数 stream 的类型不对")
-	}
-	return stream, nil
+	return llm.OptionalBool(raw, "stream", false)
 }
 
 // requiredString 取一个必须有、而且得是字符串的字段。
 func requiredString(raw json.RawMessage, name string) (string, error) {
-	var text string
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &text); err != nil {
-			return "", llm.BadParameter(name, "参数 "+name+" 的类型不对")
-		}
-	}
-	if text == "" {
-		return "", llm.BadParameter(name, "必须提供 "+name)
-	}
-	return text, nil
+	return llm.RequiredString(raw, name)
 }
 
 func decodeMessages(raw json.RawMessage) ([]llm.Message, error) {

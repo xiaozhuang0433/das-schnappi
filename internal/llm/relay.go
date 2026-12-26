@@ -13,6 +13,8 @@ const (
 	EndpointCompletions Endpoint = "completions"
 	// EndpointResponses 是 Responses 接口（POST /v1/responses）。
 	EndpointResponses Endpoint = "responses"
+	// EndpointMessages 是 Anthropic 写法的对话接口（POST /v1/messages）：Claude Code 这类工具用的格式。
+	EndpointMessages Endpoint = "messages"
 	// EndpointRerank 是重排接口（POST /v1/rerank）。它的写法沿用 Cohere、vLLM 那一派；上游不一定有这个接口，
 	// 没有时按「上游不支持」回答（501）。
 	EndpointRerank Endpoint = "rerank"
@@ -27,6 +29,8 @@ func (e Endpoint) Name() string {
 		return "文本补全"
 	case EndpointResponses:
 		return "Responses"
+	case EndpointMessages:
+		return "Anthropic 格式的对话接口"
 	case EndpointRerank:
 		return "重排接口"
 	}

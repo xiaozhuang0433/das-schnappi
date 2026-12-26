@@ -39,7 +39,7 @@ var streamLines = []string{
 }
 
 // chatOllama 是一个行为像 Ollama 的 OpenAI 兼容接口的测试服务：应答 /v1/chat/completions、/v1/completions、/v1/responses、
-// /v1/embeddings 和 /api/tags（列模型仍然走 Ollama 自己的接口），并记下最近一次收到的请求。
+// /v1/messages（Anthropic 的写法）、/v1/embeddings 和 /api/tags（列模型仍然走 Ollama 自己的接口），并记下最近一次收到的请求。
 // 请求里的模型名决定它怎么应答：正常模型照常回答；missing 返回 404；rejected 返回 400；html 回一个网页；
 // broken-stream 流到一半就断开；error-in-stream 的流第一行就是一条错误；
 // tools、single-tool、no-tools 是会用工具的模型（见 tools_test.go）。
@@ -80,6 +80,13 @@ func newFakeOllama(t *testing.T) *chatOllama {
 			return
 		}
 		responseModelReply(w, req)
+	})
+	mux.HandleFunc("/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		req, ok := f.remember(w, r)
+		if !ok {
+			return
+		}
+		messageModelReply(w, req)
 	})
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		req, ok := f.remember(w, r)
@@ -218,6 +225,16 @@ func replyError(w http.ResponseWriter, status int, message string) {
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
 		"error": map[string]any{"message": message, "type": "api_error", "param": nil, "code": nil},
+	})
+}
+
+// anthropicError 按 Anthropic 的格式写一个出错的状态码。
+func anthropicError(w http.ResponseWriter, status int, typ, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"type":  "error",
+		"error": map[string]any{"type": typ, "message": message},
 	})
 }
 

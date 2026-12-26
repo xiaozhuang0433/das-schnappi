@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm/anthropic"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 )
 
@@ -914,6 +915,171 @@ func TestOllamaProvider_Relay_Errors(t *testing.T) {
 		// 没有登记的接口按「上游不支持」分类，说明里带着是哪个接口
 		if !errors.Is(err, ErrUnsupported) || !strings.Contains(err.Error(), "nope") {
 			t.Errorf("没有登记的接口应在发出去之前报「上游不支持」，实际: %v", err)
+		}
+	})
+}
+
+// messageReq 解析一个 Anthropic 写法的对话请求。出错时让测试停下来。
+func messageReq(t *testing.T, body string) *llm.RelayRequest {
+	t.Helper()
+	req, err := anthropic.DecodeRequest([]byte(body))
+	if err != nil {
+		t.Fatalf("anthropic.DecodeRequest() 报错: %v", err)
+	}
+	return req
+}
+
+// anthropicLines 是一份 Anthropic 写法的流式应答，每一项是流里的一行：每个事件是 event: 一行、data: 一行、空一行，
+// 以 message_stop 收尾，没有结束标记。
+var anthropicLines = []string{
+	"event: message_start\n",
+	`data: {"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}` + "\n",
+	"\n",
+	"event: content_block_delta\n",
+	`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"你好"}}` + "\n",
+	"\n",
+	"event: message_stop\n",
+	`data: {"type":"message_stop"}` + "\n",
+	"\n",
+}
+
+// relayMessageStream 让假上游以事件流应答 text，适配器把它交给 emit。返回错误和交给 emit 的全部内容（拼起来）。
+func relayMessageStream(t *testing.T, text string) (error, string) {
+	t.Helper()
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, text)
+	})
+	emit, chunks := collectChunks()
+	err := p.Relay(context.Background(), u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"stream":true}`), emit)
+	var out strings.Builder
+	for _, c := range chunks() {
+		out.Write(c)
+	}
+	return err, out.String()
+}
+
+func TestOllamaProvider_Relay_Messages(t *testing.T) {
+	t.Run("非流式", func(t *testing.T) {
+		const reply = `{"id":"msg-1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":"你好"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}}`
+		var gotMethod, gotPath, gotAccept string
+		var gotBody []byte
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+			gotMethod, gotPath, gotAccept = r.Method, r.URL.Path, r.Header.Get("Accept")
+			gotBody, _ = io.ReadAll(r.Body)
+			io.WriteString(w, reply)
+		})
+		req := messageReq(t, `{"model":"m", "max_tokens": 32, "messages": [{"role": "user", "content": "你好"}], "system": "请简短", "tools": [{"name": "f"}], "thinking": {"type": "enabled"}}`)
+
+		got, err := relayAll(context.Background(), p, u, req)
+
+		if err != nil {
+			t.Fatalf("Relay() 报错: %v", err)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/v1/messages" || gotAccept != "application/json" {
+			t.Errorf("请求应为 POST /v1/messages（JSON），实际 %s %s（Accept %s）", gotMethod, gotPath, gotAccept)
+		}
+		want := `{"max_tokens":32,"messages":[{"role": "user", "content": "你好"}],"model":"m","system":"请简短","thinking":{"type": "enabled"},"tools":[{"name": "f"}]}`
+		if string(gotBody) != want {
+			t.Errorf("发给上游的请求体不符合预期:\n实际 %s\n期望 %s", gotBody, want)
+		}
+		if got != reply {
+			t.Errorf("应答应原样交出去，实际 %s", got)
+		}
+	})
+
+	// 状态码是 200、应答体却是一条 Anthropic 格式的错误：按上游出错处理
+	t.Run("非流式：应答体是一条错误", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"type":"error","error":{"type":"api_error","message":"模型加载失败"}}`)
+		})
+
+		_, err := relayAll(context.Background(), p, u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[]}`))
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.Status != 0 || e.UpstreamMessage != "模型加载失败" {
+			t.Errorf("不符合预期: %#v", err)
+		}
+	})
+
+	t.Run("流式：逐行原样交出", func(t *testing.T) {
+		var gotAccept string
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+			gotAccept = r.Header.Get("Accept")
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, line := range anthropicLines {
+				io.WriteString(w, line)
+			}
+		})
+		emit, chunks := collectChunks()
+
+		err := p.Relay(context.Background(), u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[],"stream":true}`), emit)
+
+		if err != nil {
+			t.Fatalf("Relay() 报错: %v", err)
+		}
+		if gotAccept != "text/event-stream" {
+			t.Errorf("流式请求的 Accept 应是 text/event-stream，实际 %s", gotAccept)
+		}
+		var got strings.Builder
+		for _, c := range chunks() {
+			got.Write(c)
+		}
+		// 内容逐字节相同：event: 行和它的数据行是攒在一起交的，空行自己交（三个事件加三个空行，6 次）
+		if got.String() != strings.Join(anthropicLines, "") || len(chunks()) != 6 {
+			t.Errorf("流应原样交出，实际 %q（交了 %d 次）", got.String(), len(chunks()))
+		}
+	})
+
+	// 上游在流里报错：一个 error 事件。第一个事件就是它时还什么都没交出去；输出过内容之后，报错的那个事件不交出去。
+	start := anthropicLines[0] + anthropicLines[1]
+	for _, tt := range []struct {
+		name    string
+		text    string // 流的全部内容
+		inText  string
+		emitted string // 应当交出去的全部内容
+	}{
+		{"第一个事件就是错误", "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"慢一点\"}}\n\n", "慢一点", ""},
+		{"输出过内容之后", start + "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"context canceled\"}}\n\n", "context canceled", start},
+		{"错误事件里没写原因", start + "event: error\ndata: {\"type\":\"error\"}\n\n", "上游没有说明原因", start},
+		{"对话那一种写法的错误", start + "data: {\"error\":{\"message\":\"模型加载失败\"}}\n\n", "模型加载失败", start},
+	} {
+		t.Run("流式："+tt.name, func(t *testing.T) {
+			err, got := relayMessageStream(t, tt.text)
+
+			var e *Error
+			if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || !strings.Contains(e.UpstreamMessage, tt.inText) {
+				t.Errorf("应按上游出错处理并带上上游的说明，实际 %#v", err)
+			}
+			if got != tt.emitted {
+				t.Errorf("交出去的内容不符合预期:\n实际 %q\n期望 %q", got, tt.emitted)
+			}
+		})
+	}
+
+	t.Run("流式：没有 message_stop 就断了", func(t *testing.T) {
+		err, got := relayMessageStream(t, strings.Join(anthropicLines[:6], ""))
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "没有 message_stop") || got != strings.Join(anthropicLines[:6], "") {
+			t.Errorf("不符合预期: %v（交出了 %q）", err, got)
+		}
+	})
+
+	t.Run("流式：第一行不是事件流", func(t *testing.T) {
+		for name, reply := range map[string]string{
+			"网页":       "<!DOCTYPE html>\n<html>登录页</html>\n",
+			"普通的 JSON": `{"error":{"type":"not_found_error","message":"model 'm' not found"}}` + "\n",
+		} {
+			err, got := relayMessageStream(t, reply)
+			var e *Error
+			if name == "网页" {
+				if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || got != "" {
+					t.Errorf("%s：应按应答格式不对处理、什么都不交出去，实际 %#v（交出 %q）", name, err, got)
+				}
+			} else if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || !strings.Contains(e.UpstreamMessage, "not found") || got != "" {
+				t.Errorf("%s：应按上游出错处理、什么都不交出去，实际 %#v（交出 %q）", name, err, got)
+			}
 		}
 	})
 }

@@ -58,13 +58,92 @@ type fakeChat struct {
 	embed    func(w http.ResponseWriter)
 	complete func(w http.ResponseWriter, stream bool)
 	respond  func(w http.ResponseWriter, stream bool)
+	// message 应答 Anthropic 写法的对话请求（/v1/messages）
+	message func(w http.ResponseWriter, stream bool)
 
 	mu           sync.Mutex
 	got          []chatSeen
 	embedGot     []embedSeen
 	completeGot  []relaySeen
 	responsesGot []relaySeen
+	messagesGot  []relaySeen
 }
+
+// serveMessage 应答 Anthropic 写法的对话请求（/v1/messages），并记下收到的请求。
+func (f *fakeChat) serveMessage(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	var req struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		replyError(w, http.StatusBadRequest, "请求体不是 JSON: "+err.Error())
+		return
+	}
+	f.mu.Lock()
+	f.messagesGot = append(f.messagesGot, relaySeen{Model: req.Model, Stream: req.Stream, Body: string(body)})
+	act := f.message
+	f.mu.Unlock()
+	if act != nil {
+		act(w, req.Stream)
+		return
+	}
+	messageReply(w, req.Stream)
+}
+
+// messages 返回收到的 Anthropic 写法的对话请求。
+func (f *fakeChat) messages() []relaySeen {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]relaySeen(nil), f.messagesGot...)
+}
+
+// messageObject 是 Anthropic 写法的非流式应答：模型写出的文字是 text。
+func messageObject(text string) string {
+	return `{"id":"msg-1","type":"message","role":"assistant","model":"m","content":[{"type":"text","text":` + quote(text) +
+		`}],"stop_reason":"end_turn","usage":{"input_tokens":3,"output_tokens":2}}`
+}
+
+// messageLines 是 Anthropic 写法的流式应答：每个事件是 event: 一行、data: 一行、空一行，以 message_stop 收尾。
+// 模型名只在 message_start 事件的 message 对象里。
+func messageLines(text string) []string {
+	return []string{
+		"event: message_start\n",
+		`data: {"type":"message_start","message":{"id":"msg-1","type":"message","role":"assistant","model":"m","content":[],"usage":{"input_tokens":3,"output_tokens":0}}}` + "\n",
+		"\n",
+		"event: content_block_start\n",
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}` + "\n",
+		"\n",
+		"event: content_block_delta\n",
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":` + quote(text) + `}}` + "\n",
+		"\n",
+		"event: content_block_stop\n",
+		`data: {"type":"content_block_stop","index":0}` + "\n",
+		"\n",
+		"event: message_delta\n",
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":2}}` + "\n",
+		"\n",
+		"event: message_stop\n",
+		`data: {"type":"message_stop"}` + "\n",
+		"\n",
+	}
+}
+
+// messageReply 按 Anthropic 的写法回答：非流式是一个 message 对象，流式是 messageLines 那几行。
+func messageReply(w http.ResponseWriter, stream bool) {
+	if !stream {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, messageObject("好的"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, line := range messageLines("好的") {
+		fmt.Fprint(w, line)
+	}
+}
+
+// messageErrorEvent 是 Anthropic 的流里一条错误的事件。
+const messageErrorEvent = "event: error\ndata: " + `{"type":"error","error":{"type":"api_error","message":"模型加载失败"}}` + "\n\n"
 
 // completions 返回收到的文本补全请求。
 func (f *fakeChat) completions() []relaySeen {
@@ -182,6 +261,10 @@ func (f *fakeChat) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/completions" || r.URL.Path == "/v1/responses" {
 		f.serveRelay(w, r, r.URL.Path)
+		return
+	}
+	if r.URL.Path == "/v1/messages" {
+		f.serveMessage(w, r)
 		return
 	}
 	if r.URL.Path != "/v1/chat/completions" {

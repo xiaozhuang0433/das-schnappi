@@ -9,6 +9,7 @@ package llm
 
 import (
 	"encoding/json"
+	"errors"
 	"slices"
 )
 
@@ -109,4 +110,14 @@ func NewError(status int, typ, code, message string) *Error {
 // BadParameter 表示请求里的某个参数有问题。
 func BadParameter(param, message string) *Error {
 	return &Error{Status: 400, Type: TypeInvalidRequest, Param: param, Message: message}
+}
+
+// Visible 取出可以直接交给调用方的错误。不是 *Error 的错误按网关内部错误处理，不把内部细节透给调用方。
+// 各入口协议把它编码成自己的错误格式，见 openai、anthropic、ollama 这几个包。
+func Visible(err error) *Error {
+	var e *Error
+	if !errors.As(err, &e) {
+		return NewError(500, TypeServer, "internal_error", "网关内部错误")
+	}
+	return e
 }

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"slices"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
@@ -68,7 +69,8 @@ const chatPath = "/v1/chat/completions"
 var relayTargets = map[llm.Endpoint]upstreamTarget{
 	llm.EndpointEmbeddings:  {path: "/v1/embeddings", what: "向量响应", format: dataStream},
 	llm.EndpointCompletions: {path: "/v1/completions", what: "补全响应", format: dataStream},
-	llm.EndpointResponses:   {path: "/v1/responses", what: "Responses 应答", format: eventStream},
+	llm.EndpointResponses:   {path: "/v1/responses", what: "Responses 应答", format: responseStream},
+	llm.EndpointMessages:    {path: "/v1/messages", what: "Anthropic 格式的应答", format: messageStream},
 }
 
 // post 把请求体发给上游的一个 OpenAI 格式接口，应答交给 emit：非流式是完整的应答体，交一次；流式每读到一行交一次。
@@ -113,51 +115,62 @@ var dataStream = streamFormat{
 	missing: "上游的流在没有结束标记的情况下就断了",
 }
 
-// eventStream 是 Responses 的事件流：每个事件是 event: <类型> 加一行 data: {"type": <类型>, …}，没有结束标记，
-// 以一个收尾的事件结束（response.completed、response.incomplete）。
+// namedEventStream 是「每个事件带一行 event: <类型>」的事件流：每个事件是 event: <类型> 加一行 data: {"type": <类型>, …}，
+// 没有结束标记，以类型在 terminal 里的一个事件收尾。
 // 上游出错时是一个 error 事件，或者一个失败的收尾事件（response.failed，原因写在 response.error 里）。
-var eventStream = streamFormat{
-	inspect: func(line []byte) (bool, error) {
-		payload, ok := dataObject(line)
-		if !ok {
-			return false, nil
-		}
-		var event struct {
-			Type    string `json:"type"`
-			Message string `json:"message"`
-			Error   *struct {
+// 带 event: 行的流先把这一行攒一个事件（见 namedEvents），等数据行看过不是错误再一起交出去。
+func namedEventStream(missing string, terminal ...string) streamFormat {
+	return streamFormat{
+		inspect: func(line []byte) (bool, error) {
+			payload, ok := dataObject(line)
+			if !ok {
+				return false, nil
+			}
+			var event struct {
+				Type    string `json:"type"`
 				Message string `json:"message"`
-			} `json:"error"`
-			Response *struct {
-				Error *struct {
+				Error   *struct {
 					Message string `json:"message"`
 				} `json:"error"`
-			} `json:"response"`
-		}
-		if json.Unmarshal(payload, &event) != nil {
-			return false, nil
-		}
-		nested := ""
-		if event.Error != nil {
-			nested = event.Error.Message
-		}
-		switch event.Type {
-		case "response.completed", "response.incomplete":
-			return true, nil
-		case "response.failed":
-			if event.Response != nil && event.Response.Error != nil {
-				nested = event.Response.Error.Message
+				Response *struct {
+					Error *struct {
+						Message string `json:"message"`
+					} `json:"error"`
+				} `json:"response"`
 			}
-			return false, upstreamSays("上游的流里是一个失败的收尾事件（response.failed）", nested)
-		case "error":
-			return false, upstreamSays("上游的流里是一个错误事件", firstText(nested, event.Message))
-		}
-		// 对话那一种写法的错误（顶层带 error 字段）也认
-		return false, streamError(line)
-	},
-	missing:     "上游的流在没有收尾事件的情况下就断了",
-	namedEvents: true,
+			if json.Unmarshal(payload, &event) != nil {
+				return false, nil
+			}
+			if slices.Contains(terminal, event.Type) {
+				return true, nil
+			}
+			nested := ""
+			switch event.Type {
+			case "response.failed":
+				if event.Response != nil && event.Response.Error != nil {
+					nested = event.Response.Error.Message
+				}
+				return false, upstreamSays("上游的流里是一个失败的收尾事件（response.failed）", nested)
+			case "error":
+				if event.Error != nil {
+					nested = event.Error.Message
+				}
+				return false, upstreamSays("上游的流里是一个错误事件", firstText(nested, event.Message))
+			}
+			// 对话那一种写法的错误（顶层带 error 字段）也认
+			return false, streamError(line)
+		},
+		missing:     missing,
+		namedEvents: true,
+	}
 }
+
+// responseStream 是 Responses 的事件流，以 response.completed、response.incomplete 收尾。
+var responseStream = namedEventStream("上游的流在没有收尾事件的情况下就断了", "response.completed", "response.incomplete")
+
+// messageStream 是 Anthropic 的 Messages 的事件流，以 message_stop 收尾。
+// 上游出错时是一个 error 事件，原因写在 error.message 里。
+var messageStream = namedEventStream("上游的流在没有 message_stop 这个收尾事件的情况下就断了", "message_stop")
 
 // upstreamSays 构造一个「上游在流里报了错」的错误；message 是上游给的说明，没有时说它没给。
 func upstreamSays(prefix, message string) error {

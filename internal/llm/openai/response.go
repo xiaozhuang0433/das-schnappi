@@ -3,7 +3,6 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 
@@ -34,6 +33,13 @@ func RewriteModel(body []byte, model string) []byte {
 // RewriteResponseModel 把 Responses 格式的应答里的 model 换成调用方请求的模型名，用处和 RewriteModel 一样。
 // Responses 的应答里模型名有两个地方：非流式的应答体在顶层，流式的事件在 response 对象里面。两处都会换，别的不动。
 func RewriteResponseModel(body []byte, model string) []byte {
+	return RewriteNestedModel(body, "response", model)
+}
+
+// RewriteNestedModel 把一种应答里的 model 换成调用方请求的模型名，用处和 RewriteModel 一样。
+// 这种写法里模型名有两个地方：非流式的应答体在顶层，流式的事件在 nested 这个对象里面（Responses 是 response，
+// Anthropic 的 Messages 是 message_start 事件里的 message）。两处都会换，别的不动：没有这个字段的事件原样返回。
+func RewriteNestedModel(body []byte, nested, model string) []byte {
 	start, end, ok := outerObject(body)
 	if !ok {
 		return body
@@ -43,9 +49,9 @@ func RewriteResponseModel(body []byte, model string) []byte {
 	if p, ok := setMember(object, "model", want); ok {
 		patched, changed = p, true
 	}
-	if response, ok := member(patched, "response"); ok && len(response) > 0 && response[0] == '{' {
-		if inner, ok := setMember(response, "model", want); ok {
-			patched, _ = setMember(patched, "response", inner)
+	if innerObject, ok := member(patched, nested); ok && len(innerObject) > 0 && innerObject[0] == '{' {
+		if inner, ok := setMember(innerObject, "model", want); ok {
+			patched, _ = setMember(patched, nested, inner)
 			changed = true
 		}
 	}
@@ -183,11 +189,7 @@ func ErrorBody(err error) (int, any) {
 
 // callerError 取出可以直接交给调用方的错误。不是 *llm.Error 的错误按网关内部错误处理，不把内部细节透给调用方。
 func callerError(err error) *llm.Error {
-	var e *llm.Error
-	if !errors.As(err, &e) {
-		return llm.NewError(500, llm.TypeServer, "internal_error", "网关内部错误")
-	}
-	return e
+	return llm.Visible(err)
 }
 
 // optional 把空字符串转成 null：OpenAI 的错误体里没有的字段是 null，不是空字符串。

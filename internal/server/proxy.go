@@ -9,20 +9,22 @@ import (
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/gateway"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm/anthropic"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 )
 
-// 数据面接口。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式。
-// 这里是对话和模型列表；向量这类原样转发的接口见 relay.go。
+// 数据面接口。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式
+// （/v1/messages 是例外，它是 Anthropic 的写法）。这里是对话、Anthropic 格式的对话和模型列表；向量这类原样转发的接口见 relay.go。
 const (
 	chatCompletionsPath = "/v1/chat/completions"
 	completionsPath     = "/v1/completions"
 	responsesPath       = "/v1/responses"
 	rerankPath          = "/v1/rerank"
+	messagesPath        = "/v1/messages"
 	embeddingsPath      = "/v1/embeddings"
 	modelsPath          = "/v1/models"
-	// maxBody 是对话、文本补全、Responses 和重排请求体的上限。消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多。
+	// maxBody 是对话、文本补全、Responses、重排和 Anthropic 格式对话请求体的上限。消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多。
 	maxBody = 32 << 20
 	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本。
 	maxEmbeddingsBody = 16 << 20
@@ -57,21 +59,35 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// replyFormat 是一类应答在入口这一层的写法：应答里的模型名在什么地方、流中途出错时错误怎么写。
-// 对话、文本补全、向量是同一种写法，Responses 是另一种。
+// replyFormat 是一类应答在入口这一层的写法：应答里的模型名在什么地方、错误怎么写（流开始之前是错误体，开始之后是流里的一条）。
+// 同一种写法的接口共用一份，见下面几个。
 type replyFormat struct {
 	// model 把一段应答里的模型名换成调用方请求的名字。target 是这段应答来自的目标在上游那边的模型名。
 	model func(body []byte, target, requested string) []byte
+	// errorBody 把错误编码成这种写法的错误响应体，并给出该用的 HTTP 状态码。
+	errorBody func(err error) (int, any)
 	// streamError 在流已经开始之后写出一条错误。
 	streamError func(w io.Writer, err error) error
 }
 
 var (
-	// chatFormat 是 OpenAI 的对话、文本补全、向量的写法：模型名在顶层，流里的错误是一条数据（data: {"error": …}）。
-	chatFormat = replyFormat{model: rewriteModel, streamError: openai.WriteStreamError}
+	// chatFormat 是 OpenAI 的对话、文本补全、向量、重排的写法：模型名在顶层，错误体是 {"error": {…}}，
+	// 流里的错误是一条数据（data: {"error": …}）。
+	chatFormat = replyFormat{model: rewriteModel, errorBody: openai.ErrorBody, streamError: openai.WriteStreamError}
 	// responsesFormat 是 Responses 的写法：流式时模型名在 response 对象里，流里的错误是一个事件（event: error）。
-	responsesFormat = replyFormat{model: rewriteResponseModel, streamError: openai.WriteResponsesStreamError}
+	responsesFormat = replyFormat{model: rewriteResponseModel, errorBody: openai.ErrorBody, streamError: openai.WriteResponsesStreamError}
+	// messagesFormat 是 Anthropic 的 Messages 的写法：流式时模型名在 message_start 事件的 message 对象里，
+	// 错误体是 {"type": "error", "error": {…}}，流里的错误是一个 error 事件。
+	messagesFormat = replyFormat{model: rewriteMessageModel, errorBody: anthropic.ErrorBody, streamError: anthropic.WriteStreamError}
 )
+
+// formatForPath 是一个数据面的地址该用的写法，用在还不知道是哪个接口的地方（没通过密钥校验、没有登记的接口）。
+func formatForPath(path string) replyFormat {
+	if strings.HasPrefix(path, messagesPath) {
+		return messagesFormat
+	}
+	return chatFormat
+}
 
 // readBody 读出请求体，上限是 limit 个字节。读不出来、或者超了上限时，返回的是可以直接交给调用方的错误。
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
@@ -153,6 +169,35 @@ func rewriteResponseModel(reply []byte, target, requested string) []byte {
 	return openai.RewriteResponseModel(reply, requested)
 }
 
+// rewriteMessageModel 和 rewriteModel 一样，只是模型名按 Anthropic 的写法找：流式时在 message_start 事件的 message 对象里面。
+func rewriteMessageModel(reply []byte, target, requested string) []byte {
+	if target == requested {
+		return reply
+	}
+	return openai.RewriteNestedModel(reply, "message", requested)
+}
+
+// handleMessages 是 POST /v1/messages：接收 Anthropic 格式的对话请求，转发给上游（Ollama 自己也支持这种写法），
+// Claude Code 这类工具把 base URL 指到网关就能用。
+// 网关只看 model、stream 和 messages 在不在，max_tokens、system、tools、thinking 这些原样交给上游，
+// 应答（非流式的 message 对象，或者流式的一个个事件）原样交回，错误按 Anthropic 的格式。
+// messages 不做结构转换：它的写法不是 OpenAI 的 messages，转换规则还不认识它。
+func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
+	body, err := readBody(w, r, maxBody)
+	if err != nil {
+		s.writeForwardError(w, r, messagesFormat, nil, err, false)
+		return
+	}
+	req, err := anthropic.DecodeRequest(body)
+	if err != nil {
+		s.writeForwardError(w, r, messagesFormat, nil, err, false)
+		return
+	}
+	s.respond(w, r, messagesFormat, req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
+		return s.gateway.Relay(r.Context(), req, requestID(r.Context()), emit)
+	})
+}
+
 // forwardHeaders 写下说明请求去向的响应头：交给了哪个上游、在上游那边用的哪个模型、命中了哪些转换规则。
 // 响应头必须在响应体之前写，所以调用的一方要等知道是谁应答了再调用它。
 func (s *Server) forwardHeaders(w http.ResponseWriter, call *gateway.Call, requestID string) {
@@ -211,8 +256,10 @@ func modelObject(e gateway.ModelEntry) openai.Model {
 }
 
 // handleV1NotFound 统一回应 /v1/ 下没有登记的接口，用 OpenAI 的错误格式。
+// /v1/messages… 下的例外（比如 Anthropic 的客户端来查 /v1/messages/count_tokens）：那种客户端只认它自己的格式。
 func handleV1NotFound(w http.ResponseWriter, r *http.Request) {
-	status, body := openai.ErrorBody(llm.NewError(http.StatusNotFound, llm.TypeInvalidRequest, "not_found", "接口不存在: "+r.Method+" "+r.URL.Path))
+	err := llm.NewError(http.StatusNotFound, llm.TypeInvalidRequest, "not_found", "接口不存在: "+r.Method+" "+r.URL.Path)
+	status, body := formatForPath(r.URL.Path).errorBody(err)
 	writeJSON(w, status, body)
 }
 
@@ -233,13 +280,13 @@ func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, forma
 	if call != nil {
 		upstreamID, model = call.Target.Upstream.ID, call.Target.Model
 	}
-	status := s.logForwardError(upstreamID, model, err)
+	status, body := format.errorBody(err)
+	s.logForwardError(upstreamID, model, err, status)
 
 	if streaming {
 		_ = format.streamError(w, err)
 		return
 	}
-	_, body := openai.ErrorBody(err)
 	writeJSON(w, status, body)
 }
 
@@ -249,11 +296,10 @@ func (s *Server) callerGone(w http.ResponseWriter, err error) {
 	s.logger.Debug("调用方在请求完成前断开了", "err", errText(err))
 }
 
-// logForwardError 记下一次转发没有成功，返回该给调用方的状态码。
+// logForwardError 记下一次转发没有成功。status 是该给调用方的状态码。
 // 请求本身的问题（4xx）记 debug；网关和上游的问题（5xx）记 error。
 // upstreamID 与 model 说明请求发给了谁；在选去处这一步就出错时都为空。
-func (s *Server) logForwardError(upstreamID, model string, err error) int {
-	status, _ := openai.ErrorBody(err)
+func (s *Server) logForwardError(upstreamID, model string, err error, status int) {
 	attrs := []any{"status", status, "err", errText(err)}
 	if upstreamID != "" {
 		attrs = append(attrs, "upstream", upstreamID, "model", model)
@@ -263,7 +309,6 @@ func (s *Server) logForwardError(upstreamID, model string, err error) int {
 	} else {
 		s.logger.Debug("请求被拒绝", attrs...)
 	}
-	return status
 }
 
 func errText(err error) string {
