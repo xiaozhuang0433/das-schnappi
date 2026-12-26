@@ -1,7 +1,7 @@
 import { jsonBody, requestJson } from '@/api/http';
 import type { APIKeyItem, CreatedAPIKey } from '@/types/apikey';
 
-/** 全部调用密钥（不含密钥本身）。一个都没有表示对话和向量接口不校验调用方 */
+/** 全部调用密钥（不含密钥本身）。一个都没有表示调用模型的接口不校验调用方 */
 export function fetchAPIKeys(): Promise<APIKeyItem[]> {
   return requestJson<APIKeyItem[]>('/api/v1/api-keys');
 }

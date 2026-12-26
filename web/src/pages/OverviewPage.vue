@@ -41,6 +41,7 @@ const rows = computed(() => {
     { label: '版本', value: info.value.version },
     { label: '监听地址', value: info.value.addr },
     { label: '对话接口', value: 'POST /v1/chat/completions' },
+    { label: '文本补全接口', value: 'POST /v1/completions' },
     { label: '向量接口', value: 'POST /v1/embeddings' },
     { label: '调用密钥', value: info.value.apiKeys > 0 ? `已配置 ${info.value.apiKeys} 个` : '未配置' },
     { label: '启动时间', value: formatTime(info.value.startedAt) },
@@ -71,7 +72,7 @@ onMounted(load);
         class="rounded-lg border border-amber-200/80 bg-amber-50 px-3.5 py-2.5 text-[13px] leading-6 text-amber-800"
         role="status"
       >
-        <span class="font-medium">对话和向量接口没有鉴权。</span>还没有调用密钥，任何能访问到网关端口的人都能通过它调用上游的模型，
+        <span class="font-medium">调用模型的接口没有鉴权。</span>还没有调用密钥，任何能访问到网关端口的人都能通过它调用上游的模型，
         只在本机或可信的内网里这样用。在
         <RouterLink to="/keys" class="font-medium underline underline-offset-2 hover:text-amber-900">调用密钥</RouterLink>
         页创建一个，立即生效。

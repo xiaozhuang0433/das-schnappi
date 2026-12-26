@@ -234,32 +234,65 @@ func TestEncodeChatRequest_BuiltMessage(t *testing.T) {
 	}
 }
 
-func TestDecodeEmbedRequest(t *testing.T) {
+func TestDecodeRelayRequest(t *testing.T) {
+	// 向量：input 的各种写法都不解释
 	for _, input := range []string{`"你好"`, `["你好","再见"]`, `[1212,318]`, `[[1212],[318]]`} {
-		req, err := DecodeEmbedRequest([]byte(`{"model":"embed:1b","input":` + input + `,"encoding_format":"base64","dimensions":256}`))
+		req, err := DecodeRelayRequest([]byte(`{"model":"embed:1b","input":`+input+`,"encoding_format":"base64","dimensions":256}`), llm.EndpointEmbeddings)
 		if err != nil {
 			t.Fatalf("input 为 %s 时不应报错: %v", input, err)
 		}
-		if req.Model != "embed:1b" || string(req.Fields["dimensions"]) != "256" || string(req.Fields["encoding_format"]) != `"base64"` {
+		if req.Endpoint != llm.EndpointEmbeddings || req.Model != "embed:1b" || string(req.Fields["dimensions"]) != "256" ||
+			string(req.Fields["encoding_format"]) != `"base64"` {
 			t.Errorf("解析结果不符合预期: %+v", req)
 		}
 	}
+	// 向量不是流式的：stream 原样带着，网关不看它，写成什么也不报错
+	req, err := DecodeRelayRequest([]byte(`{"model":"embed:1b","input":"你好","stream":"yes"}`), llm.EndpointEmbeddings)
+	if err != nil || req.Stream || string(req.Fields["stream"]) != `"yes"` {
+		t.Errorf("向量请求不应解释 stream，实际 %+v, %v", req, err)
+	}
+
+	// 文本补全：看 stream，要求有 prompt；prompt 怎么写不解释
+	for _, prompt := range []string{`"你好"`, `["a","b"]`, `[1212,318]`, `""`} {
+		req, err := DecodeRelayRequest([]byte(`{"model":"m","prompt":`+prompt+`,"stream":true,"max_tokens":8}`), llm.EndpointCompletions)
+		if err != nil {
+			t.Fatalf("prompt 为 %s 时不应报错: %v", prompt, err)
+		}
+		if req.Endpoint != llm.EndpointCompletions || req.Model != "m" || !req.Stream || string(req.Fields["max_tokens"]) != "8" {
+			t.Errorf("解析结果不符合预期: %+v", req)
+		}
+	}
+	// 没写 stream 就是非流式
+	req, err = DecodeRelayRequest([]byte(`{"model":"m","prompt":"你好"}`), llm.EndpointCompletions)
+	if err != nil || req.Stream {
+		t.Errorf("没写 stream 应是非流式，实际 %+v, %v", req, err)
+	}
+
 	tests := []struct {
-		name  string
-		body  string
-		want  string
-		param string
+		name     string
+		endpoint llm.Endpoint
+		body     string
+		want     string
+		param    string
 	}{
-		{"不是 JSON", `{model: m}`, "不是合法的 JSON", ""},
-		{"不是对象", `["m"]`, "必须是一个 JSON 对象", ""},
-		{"缺 model", `{"input":"你好"}`, "必须提供 model", "model"},
-		{"缺 input", `{"model":"embed:1b"}`, "必须提供 input", "input"},
-		{"input 是 null", `{"model":"embed:1b","input":null}`, "必须提供 input", "input"},
-		{"input 是空数组", `{"model":"embed:1b","input":[]}`, "input 不能是空数组", "input"},
+		{"向量：不是 JSON", llm.EndpointEmbeddings, `{model: m}`, "不是合法的 JSON", ""},
+		{"向量：不是对象", llm.EndpointEmbeddings, `["m"]`, "必须是一个 JSON 对象", ""},
+		{"向量：缺 model", llm.EndpointEmbeddings, `{"input":"你好"}`, "必须提供 model", "model"},
+		{"向量：model 不是字符串", llm.EndpointEmbeddings, `{"model":1,"input":"你好"}`, "参数 model 的类型不对", "model"},
+		{"向量：缺 input", llm.EndpointEmbeddings, `{"model":"embed:1b"}`, "必须提供 input", "input"},
+		{"向量：input 是 null", llm.EndpointEmbeddings, `{"model":"embed:1b","input":null}`, "必须提供 input", "input"},
+		{"向量：input 是空数组", llm.EndpointEmbeddings, `{"model":"embed:1b","input":[]}`, "input 不能是空数组", "input"},
+
+		{"补全：不是 JSON", llm.EndpointCompletions, `{model: m}`, "不是合法的 JSON", ""},
+		{"补全：不是对象", llm.EndpointCompletions, `["m"]`, "必须是一个 JSON 对象", ""},
+		{"补全：缺 model", llm.EndpointCompletions, `{"prompt":"你好"}`, "必须提供 model", "model"},
+		{"补全：缺 prompt", llm.EndpointCompletions, `{"model":"m"}`, "必须提供 prompt", "prompt"},
+		{"补全：prompt 是 null", llm.EndpointCompletions, `{"model":"m","prompt":null}`, "必须提供 prompt", "prompt"},
+		{"补全：stream 的类型不对", llm.EndpointCompletions, `{"model":"m","prompt":"你好","stream":"yes"}`, "参数 stream 的类型不对", "stream"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			req, err := DecodeEmbedRequest([]byte(tt.body))
+			req, err := DecodeRelayRequest([]byte(tt.body), tt.endpoint)
 			if err == nil {
 				t.Fatalf("期望报错，实际解析出了 %+v", req)
 			}
@@ -271,16 +304,26 @@ func TestDecodeEmbedRequest(t *testing.T) {
 	}
 }
 
-func TestEncodeEmbedRequest(t *testing.T) {
-	req, err := DecodeEmbedRequest([]byte(`{"model":"vec","input":["你好"],"dimensions":256,"some_future_param":true}`))
+func TestEncodeRelayRequest(t *testing.T) {
+	req, err := DecodeRelayRequest([]byte(`{"model":"vec","input":["你好"],"dimensions":256,"some_future_param":true}`), llm.EndpointEmbeddings)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	got := string(EncodeEmbedRequest(req, "embed:1b"))
+	got := string(EncodeRelayRequest(req, "embed:1b"))
 	// 只换 model，其余的原样带上
 	want := `{"dimensions":256,"input":["你好"],"model":"embed:1b","some_future_param":true}`
 	if got != want {
+		t.Errorf("编码结果不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+
+	// 流式与否以中间格式为准：不是从请求里解出来的请求也要带上 stream
+	req, err = DecodeRelayRequest([]byte(`{"model":"m","prompt":"你好"}`), llm.EndpointCompletions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Stream = true
+	if got, want := string(EncodeRelayRequest(req, "real")), `{"model":"real","prompt":"你好","stream":true}`; got != want {
 		t.Errorf("编码结果不符合预期:\n实际 %s\n期望 %s", got, want)
 	}
 }

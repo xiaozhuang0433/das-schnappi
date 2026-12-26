@@ -476,7 +476,27 @@ func (brokenTransport) RoundTrip(*http.Request) (*http.Response, error) {
 	return nil, fmt.Errorf("这个 client 不该被用到")
 }
 
-func TestOllamaProvider_Embed(t *testing.T) {
+// embedReq 解析一个向量请求。出错时让测试停下来。
+func embedReq(t *testing.T, body string) *llm.RelayRequest {
+	t.Helper()
+	req, err := openai.DecodeRelayRequest([]byte(body), llm.EndpointEmbeddings)
+	if err != nil {
+		t.Fatalf("DecodeRelayRequest() 报错: %v", err)
+	}
+	return req
+}
+
+// relayAll 发一次原样转发的请求，把交给 emit 的每一段拼起来返回。
+func relayAll(ctx context.Context, p *ollamaProvider, u Upstream, req *llm.RelayRequest) (string, error) {
+	var out strings.Builder
+	err := p.Relay(ctx, u, req, func(chunk []byte) error {
+		out.Write(chunk)
+		return nil
+	})
+	return out.String(), err
+}
+
+func TestOllamaProvider_Relay(t *testing.T) {
 	var gotMethod, gotPath, gotAccept string
 	var gotBody []byte
 	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
@@ -484,38 +504,130 @@ func TestOllamaProvider_Embed(t *testing.T) {
 		gotBody, _ = io.ReadAll(r.Body)
 		io.WriteString(w, `{"object":"list","data":[{"object":"embedding","embedding":[0.1,-0.2],"index":0}],"model":"m","usage":{"prompt_tokens":2,"total_tokens":2}}`)
 	})
-	req, err := openai.DecodeEmbedRequest([]byte(`{"model":"alias","input":"你好","dimensions":256,"encoding_format":"base64"}`))
-	if err != nil {
-		t.Fatalf("DecodeEmbedRequest() 报错: %v", err)
-	}
+	req := embedReq(t, `{"model":"alias","input":"你好","dimensions":256,"encoding_format":"base64"}`)
+	// 网关在选去处之后把模型名换成了上游那边的
+	req.Model = "real-model"
 
-	got, err := p.Embed(context.Background(), u, req)
+	got, err := relayAll(context.Background(), p, u, req)
 
 	if err != nil {
-		t.Fatalf("Embed() 报错: %v", err)
+		t.Fatalf("Relay() 报错: %v", err)
 	}
 	if gotMethod != http.MethodPost || gotPath != "/v1/embeddings" || gotAccept != "application/json" {
 		t.Errorf("请求应为 POST /v1/embeddings（JSON），实际 %s %s（Accept %s）", gotMethod, gotPath, gotAccept)
 	}
-	// 模型名换成上游那边的；调用方请求里本来就是上游的名字时原样
-	if want := `{"dimensions":256,"encoding_format":"base64","input":"你好","model":"alias"}`; string(gotBody) != want {
+	// 只把模型名换成上游那边的，其余的字段原样带上
+	if want := `{"dimensions":256,"encoding_format":"base64","input":"你好","model":"real-model"}`; string(gotBody) != want {
 		t.Errorf("发给上游的请求体不符合预期:\n实际 %s\n期望 %s", gotBody, want)
 	}
-	// 应答原样交回去
-	if !strings.HasPrefix(string(got), `{"object":"list","data":[{"object":"embedding","embedding":[0.1,-0.2],"index":0}]`) {
+	// 应答原样交出去
+	if !strings.HasPrefix(got, `{"object":"list","data":[{"object":"embedding","embedding":[0.1,-0.2],"index":0}]`) {
 		t.Errorf("应答应原样交出去，实际 %s", got)
 	}
 }
 
-func TestOllamaProvider_Embed_Errors(t *testing.T) {
+// completeReq 解析一个文本补全请求。出错时让测试停下来。
+func completeReq(t *testing.T, body string) *llm.RelayRequest {
+	t.Helper()
+	req, err := openai.DecodeRelayRequest([]byte(body), llm.EndpointCompletions)
+	if err != nil {
+		t.Fatalf("DecodeRelayRequest() 报错: %v", err)
+	}
+	return req
+}
+
+// textLines 是一份文本补全的流式应答（OpenAI 的格式），每一项是流里的一行。
+var textLines = []string{
+	`data: {"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"text":"Paris","index":0,"logprobs":null,"finish_reason":null}]}` + "\n",
+	"\n",
+	`data: {"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"text":"","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}` + "\n",
+	"\n",
+	"data: [DONE]\n",
+	"\n",
+}
+
+func TestOllamaProvider_Relay_Completions(t *testing.T) {
+	t.Run("非流式", func(t *testing.T) {
+		const reply = `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"text":"Paris","index":0,"logprobs":null,"finish_reason":"length"}],"usage":{"prompt_tokens":5,"completion_tokens":1,"total_tokens":6}}`
+		var gotMethod, gotPath, gotAccept string
+		var gotBody []byte
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+			gotMethod, gotPath, gotAccept = r.Method, r.URL.Path, r.Header.Get("Accept")
+			gotBody, _ = io.ReadAll(r.Body)
+			io.WriteString(w, reply)
+		})
+		req := completeReq(t, `{"model":"m", "prompt": "The capital of France is", "max_tokens": 8, "suffix": "!", "echo": true, "logprobs": 1}`)
+
+		got, err := relayAll(context.Background(), p, u, req)
+
+		if err != nil {
+			t.Fatalf("Relay() 报错: %v", err)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/v1/completions" || gotAccept != "application/json" {
+			t.Errorf("请求应为 POST /v1/completions（JSON），实际 %s %s（Accept %s）", gotMethod, gotPath, gotAccept)
+		}
+		// 参数原样带到：值里面的空格照抄
+		if want := `{"echo":true,"logprobs":1,"max_tokens":8,"model":"m","prompt":"The capital of France is","suffix":"!"}`; string(gotBody) != want {
+			t.Errorf("发给上游的请求体不符合预期:\n实际 %s\n期望 %s", gotBody, want)
+		}
+		if got != reply {
+			t.Errorf("应答应原样交出去，实际 %s", got)
+		}
+	})
+
+	t.Run("流式", func(t *testing.T) {
+		var gotAccept string
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+			gotAccept = r.Header.Get("Accept")
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, line := range textLines {
+				io.WriteString(w, line)
+			}
+		})
+		emit, chunks := collectChunks()
+
+		err := p.Relay(context.Background(), u, completeReq(t, `{"model":"m","prompt":"hi","stream":true}`), emit)
+
+		if err != nil {
+			t.Fatalf("Relay() 报错: %v", err)
+		}
+		if gotAccept != "text/event-stream" {
+			t.Errorf("流式请求的 Accept 应是 text/event-stream，实际 %s", gotAccept)
+		}
+		// 每读到一行交一行，先后不变，空行和结束标记也在
+		var got []string
+		for _, c := range chunks() {
+			got = append(got, string(c))
+		}
+		if strings.Join(got, "|") != strings.Join(textLines, "|") {
+			t.Errorf("流应逐行原样交出，实际 %q", got)
+		}
+	})
+
+	t.Run("流式：没有结束标记就断了", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, textLines[0]+textLines[1])
+		})
+		emit, chunks := collectChunks()
+
+		err := p.Relay(context.Background(), u, completeReq(t, `{"model":"m","prompt":"hi","stream":true}`), emit)
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "断了") || len(chunks()) != 2 {
+			t.Errorf("不符合预期: %v（交出了 %d 段）", err, len(chunks()))
+		}
+	})
+}
+
+func TestOllamaProvider_Relay_Errors(t *testing.T) {
 	t.Run("上游报错", func(t *testing.T) {
 		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusNotImplemented)
 			io.WriteString(w, `{"error":{"message":"This server does not support embeddings","type":"api_error"}}`)
 		})
-		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
 
-		_, err := p.Embed(context.Background(), u, req)
+		_, err := relayAll(context.Background(), p, u, embedReq(t, `{"model":"m","input":"你好"}`))
 
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.Status != 501 || e.UpstreamMessage != "This server does not support embeddings" {
@@ -524,9 +636,8 @@ func TestOllamaProvider_Embed_Errors(t *testing.T) {
 	})
 	t.Run("应答不是 JSON", func(t *testing.T) {
 		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `nope`) })
-		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
 
-		_, err := p.Embed(context.Background(), u, req)
+		_, err := relayAll(context.Background(), p, u, embedReq(t, `{"model":"m","input":"你好"}`))
 
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "向量响应不是一个 JSON 对象") {
@@ -537,9 +648,8 @@ func TestOllamaProvider_Embed_Errors(t *testing.T) {
 		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
 			io.WriteString(w, `{"error":{"message":"dimensions 2000 exceeds embedding length 1024","type":"api_error"}}`)
 		})
-		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
 
-		_, err := p.Embed(context.Background(), u, req)
+		_, err := relayAll(context.Background(), p, u, embedReq(t, `{"model":"m","input":"你好"}`))
 
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.UpstreamMessage != "dimensions 2000 exceeds embedding length 1024" {
@@ -549,13 +659,21 @@ func TestOllamaProvider_Embed_Errors(t *testing.T) {
 	t.Run("连不上", func(t *testing.T) {
 		closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 		closed.Close()
-		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
 
-		_, err := (&ollamaProvider{client: &http.Client{}, chatClient: &http.Client{}}).Embed(context.Background(),
-			Upstream{ID: "x", Type: TypeOllama, BaseURL: closed.URL}, req)
+		_, err := relayAll(context.Background(), &ollamaProvider{client: &http.Client{}, chatClient: &http.Client{}},
+			Upstream{ID: "x", Type: TypeOllama, BaseURL: closed.URL}, embedReq(t, `{"model":"m","input":"你好"}`))
 
 		if !errors.Is(err, ErrUnreachable) {
 			t.Errorf("连不上上游应返回 ErrUnreachable，实际: %v", err)
+		}
+	})
+	t.Run("没有登记的接口", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { t.Error("请求不应发出去") })
+
+		_, err := relayAll(context.Background(), p, u, &llm.RelayRequest{Endpoint: llm.Endpoint("nope"), Model: "m"})
+
+		if err == nil || !strings.Contains(err.Error(), "nope") || errors.As(err, new(*Error)) {
+			t.Errorf("没有登记的接口应在发出去之前报错，实际: %v", err)
 		}
 	})
 }
@@ -569,12 +687,12 @@ func TestChatProviderFor(t *testing.T) {
 	}
 }
 
-func TestEmbedProviderFor(t *testing.T) {
-	if _, ok := EmbedProviderFor(Upstream{Type: TypeOllama}); !ok {
-		t.Error("ollama 类型应支持向量")
+func TestRelayProviderFor(t *testing.T) {
+	if _, ok := RelayProviderFor(Upstream{Type: TypeOllama}); !ok {
+		t.Error("ollama 类型应支持原样转发（向量）")
 	}
-	if _, ok := EmbedProviderFor(Upstream{Type: "nope"}); ok {
-		t.Error("没有登记的类型不应返回向量适配器")
+	if _, ok := RelayProviderFor(Upstream{Type: "nope"}); ok {
+		t.Error("没有登记的类型不应返回原样转发的适配器")
 	}
 }
 

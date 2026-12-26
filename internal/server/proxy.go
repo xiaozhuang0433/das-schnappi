@@ -14,13 +14,14 @@ import (
 )
 
 // 数据面接口。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式。
-// 这里是对话和模型列表；向量接口见 embeddings.go。
+// 这里是对话和模型列表；向量这类原样转发的接口见 relay.go。
 const (
 	chatCompletionsPath = "/v1/chat/completions"
+	completionsPath     = "/v1/completions"
 	embeddingsPath      = "/v1/embeddings"
 	modelsPath          = "/v1/models"
-	// maxChatBody 是对话请求体的上限。消息里可以带图片这类内容块（base64 编码的），比纯文本大得多。
-	maxChatBody = 32 << 20
+	// maxBody 是对话和文本补全请求体的上限。消息里可以带图片这类内容块（base64 编码的），比纯文本大得多。
+	maxBody = 32 << 20
 	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本。
 	maxEmbeddingsBody = 16 << 20
 	// statusClientClosedRequest 表示调用方在请求完成之前断开了（沿用 nginx 的写法，只出现在访问日志里）。
@@ -39,49 +40,45 @@ const (
 // 请求里网关只看 model、messages、stream：选去处、过转换规则、决定怎么转发应答；其余的参数原样带给上游。
 // 上游的应答原样交回调用方，只有应答里的模型名在经路由转发时换回调用方请求的名字。
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
-	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxChatBody))
+	body, err := readBody(w, r, maxBody)
 	if err != nil {
-		var tooLarge *http.MaxBytesError
-		if errors.As(err, &tooLarge) {
-			s.writeChatError(w, r, nil, llm.NewError(http.StatusRequestEntityTooLarge, llm.TypeInvalidRequest, "request_too_large", "请求体太大"), false)
-		} else {
-			s.writeChatError(w, r, nil, llm.NewError(400, llm.TypeInvalidRequest, "invalid_json", "读取请求体失败"), false)
-		}
+		s.writeForwardError(w, r, nil, err, false)
 		return
 	}
 	req, err := openai.DecodeChatRequest(body)
 	if err != nil {
-		s.writeChatError(w, r, nil, err, false)
+		s.writeForwardError(w, r, nil, err, false)
 		return
 	}
-
-	if !req.Stream {
-		s.chatOnce(w, r, req)
-		return
-	}
-	s.chatStream(w, r, req)
-}
-
-// chatOnce 处理非流式请求：上游的应答体原样写给调用方。
-func (s *Server) chatOnce(w http.ResponseWriter, r *http.Request, req *llm.ChatRequest) {
-	var reply []byte
-	call, err := s.gateway.Chat(r.Context(), req, requestID(r.Context()), func(_ *gateway.Call, chunk []byte) error {
-		reply = chunk
-		return nil
+	s.respond(w, r, req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
+		return s.gateway.Chat(r.Context(), req, requestID(r.Context()), emit)
 	})
-	if err != nil {
-		s.writeChatError(w, r, call, err, false)
-		return
-	}
-	s.forwardHeaders(w, call, requestID(r.Context()))
-	writeJSONBody(w, http.StatusOK, rewriteModel(reply, call.Target.Model, req.Model))
 }
 
-// chatStream 处理流式请求：上游每写出一段，就立即原样写给调用方。
-// 响应头推迟到写出第一段时才发：如果上游在开工前就出了错（比如找不到模型），还能用正常的状态码返回错误。
-// 经路由转发时前面失败的目标会被换掉，所以去向也要等到这时才定得下来。
+// readBody 读出请求体，上限是 limit 个字节。读不出来、或者超了上限时，返回的是可以直接交给调用方的错误。
+func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, limit))
+	if err == nil {
+		return body, nil
+	}
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return nil, llm.NewError(http.StatusRequestEntityTooLarge, llm.TypeInvalidRequest, "request_too_large", "请求体太大")
+	}
+	return nil, llm.NewError(400, llm.TypeInvalidRequest, "invalid_json", "读取请求体失败")
+}
+
+// respond 把一次请求交给网关，把网关交来的应答写给调用方。数据面的接口共用这一段。
+//
+// 非流式时上游的应答体原样写给调用方。
+// 流式时上游每写出一段，就立即原样写给调用方。响应头推迟到写出第一段时才发：如果上游在开工之前就出了错（比如找不到模型），
+// 还能用正常的状态码返回错误。经路由转发时前面失败的目标会被换掉，所以去向也要等到这时才定得下来。
 // 结束标记（data: [DONE]）是上游写的，原样带回来；流中途出了错时不再有结束标记，改成写一条错误。
-func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, req *llm.ChatRequest) {
+//
+// model 是调用方请求的模型名：经路由转发时，应答里的模型名要换回它。
+// send 把请求发给网关；网关交来的每一段应答经 emit 交给这里，附带说明它来自哪个目标。
+func (s *Server) respond(w http.ResponseWriter, r *http.Request, model string, stream bool,
+	send func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error)) {
 	rc := http.NewResponseController(w)
 	started := false
 	start := func(call *gateway.Call) {
@@ -97,22 +94,31 @@ func (s *Server) chatStream(w http.ResponseWriter, r *http.Request, req *llm.Cha
 		header.Set("X-Accel-Buffering", "no")
 		w.WriteHeader(http.StatusOK)
 	}
-
-	call, err := s.gateway.Chat(r.Context(), req, requestID(r.Context()), func(c *gateway.Call, chunk []byte) error {
+	var reply []byte
+	call, err := send(func(c *gateway.Call, chunk []byte) error {
+		if !stream {
+			reply = chunk
+			return nil
+		}
 		start(c)
-		if _, err := w.Write(rewriteModel(chunk, c.Target.Model, req.Model)); err != nil {
+		if _, err := w.Write(rewriteModel(chunk, c.Target.Model, model)); err != nil {
 			return err
 		}
 		return rc.Flush()
 	})
 	if err != nil {
-		s.writeChatError(w, r, call, err, started)
+		s.writeForwardError(w, r, call, err, started)
+		return
+	}
+	if !stream {
+		s.forwardHeaders(w, call, requestID(r.Context()))
+		writeJSONBody(w, http.StatusOK, rewriteModel(reply, call.Target.Model, model))
 	}
 }
 
 // rewriteModel 把应答里的模型名换回调用方请求的名字。
 // 应答里写的是上游那边的模型名，经路由转发时和调用方请求的不一样；一样时（不经路由）原样返回，不去解析应答。
-// target 是这次应答的上游那边的模型名。对话和向量共用。
+// target 是这次应答的上游那边的模型名。数据面的接口共用。
 func rewriteModel(reply []byte, target, requested string) []byte {
 	if target == requested {
 		return reply
@@ -183,10 +189,10 @@ func handleV1NotFound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, status, body)
 }
 
-// writeChatError 把转发过程中的错误返回给调用方。
+// writeForwardError 把转发过程中的错误返回给调用方。数据面的接口共用。
 // call 是出错的（或者第一个出错的）那一次调用；在选去处这一步就出错时为 nil。
 // streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误。
-func (s *Server) writeChatError(w http.ResponseWriter, r *http.Request, call *gateway.Call, err error, streaming bool) {
+func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, call *gateway.Call, err error, streaming bool) {
 	if r.Context().Err() != nil {
 		s.callerGone(w, err)
 		return

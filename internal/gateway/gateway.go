@@ -1,7 +1,7 @@
 // Package gateway 是转发的编排：把对话、向量这类请求交给合适的上游。
 //
 // 它把几个部分串起来：按模型名选去处（命中路由时是路由的目标，否则直接按模型名找上游）
-// → 消息体的结构转换（只有对话有）→ 调用上游的适配器。向量见 Embed。
+// → 消息体的结构转换（只有对话有）→ 调用上游的适配器。向量这类原样转发的请求见 Relay。
 // 这几部分各自不知道对方的存在，换入口协议、加上游类型、加转换规则都只需要改自己那一块。
 package gateway
 
@@ -84,7 +84,9 @@ type Target struct {
 	Model string
 }
 
-// Call 是一次准备好的调用：去处已经选定，请求也已经按那边的模型转换过，随时可以发出去。
+// Call 是一次准备好的调用：去处已经选定，随时可以发出去。
+// 对话请求在这时已经按那边的模型做过结构转换，Family、Before、After、Changes 说明转换的情况；
+// 原样转发的请求（向量这些）没有这一步，这几个字段是空的。
 type Call struct {
 	Target Target
 	// Family 是模型被认成的家族，认不出时为空。
@@ -95,7 +97,9 @@ type Call struct {
 	// Changes 是转换规则对这次请求做的改动，用于转换记录。
 	Changes []transform.Change
 
+	// provider 与 relayer 是发这次调用要用的适配器：对话用前者，原样转发的请求用后者。
 	provider upstream.ChatProvider
+	relayer  upstream.RelayProvider
 }
 
 // Prepare 按请求里的模型名选出去处，对请求做结构转换（会就地修改 req），并记一条转换记录，返回随时可以发出去的调用。
@@ -189,35 +193,51 @@ func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, 
 	if err != nil {
 		return nil, err
 	}
-	var (
-		sent     *Call           // 第一个真正发出去过的尝试：全部失败时按它来说明
-		failures []targetFailure // 失败过的尝试，按先后
-		counted  bool            // 这次请求的规则命中记过没有
-	)
-	for i, target := range p.targets {
+	counted := false // 这次请求的规则命中记过没有
+	return dispatch(ctx, s, p, trace, emit, func(target Target, emit func(*Call, []byte) error) (*Call, bool, error) {
 		// 每个目标各拿一份副本：结构转换会就地修改请求，而各个目标那边的模型可能属于不同的家族
 		attempt := req.Clone()
 		call, err := s.prepare(target, p.route, attempt, trace, !counted)
-		if err == nil {
-			// 规则的命中按请求记，不按尝试记：一次请求只记第一次
-			counted = true
-			var emitted bool
-			var fromUpstream bool
-			fromUpstream, err = call.chat(ctx, attempt, func(chunk []byte) error {
-				emitted = true
-				return emit(call, chunk)
-			})
-			if err == nil {
-				return call, nil
-			}
-			if sent == nil {
-				sent = call
-			}
+		if err != nil {
+			// 这个目标用不上（比如它的上游不支持对话）：换下一个
+			return nil, true, err
+		}
+		// 规则的命中按请求记，不按尝试记：一次请求只记第一次
+		counted = true
+		emitted := false
+		fromUpstream, err := call.chat(ctx, attempt, func(chunk []byte) error {
+			emitted = true
+			return emit(call, chunk)
+		})
+		if err != nil {
 			s.records.Fail(trace, target.Upstream.ID, err.Error())
-			if !fromUpstream || emitted || ctx.Err() != nil {
-				// 不怪这个目标（请求本身的问题，或者调用方断开了），或者已经给调用方写出过内容：换了目标也没用，或者没法换
-				return call, err
-			}
+		}
+		// 不怪这个目标（请求本身的问题，或者调用方断开了），或者已经给调用方写出过内容：换了目标也没用，或者没法换
+		return call, fromUpstream && !emitted && ctx.Err() == nil, err
+	})
+}
+
+// dispatch 依次试 plan 里的目标，直到有一个成功；对话和原样转发的请求共用这一段。
+//
+// run 对一个目标准备并发送一次尝试，应答交给 emit。失败时它用第二个返回值说明换下一个目标有没有用。
+// 全部目标都失败时，返回第一个目标的错误，说明里附上其余目标失败的原因。
+// 返回的 Call 是应答的那一次；全部失败时是第一个真正发出去过的尝试，选不出去处时为 nil。
+func dispatch(ctx context.Context, s *Service, p plan, trace string, emit func(*Call, []byte) error,
+	run func(target Target, emit func(*Call, []byte) error) (call *Call, retry bool, err error)) (*Call, error) {
+	var (
+		sent     *Call           // 第一个真正发出去过的尝试：全部失败时按它来说明
+		failures []targetFailure // 失败过的尝试，按先后
+	)
+	for i, target := range p.targets {
+		call, retry, err := run(target, emit)
+		if err == nil {
+			return call, nil
+		}
+		if sent == nil {
+			sent = call
+		}
+		if !retry {
+			return call, err
 		}
 		failures = append(failures, targetFailure{target: target, err: err})
 		if i < len(p.targets)-1 {
@@ -226,7 +246,7 @@ func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, 
 				"attempt", i+1, "of", len(p.targets), "err", err.Error())
 		}
 	}
-	err = failures[0].err
+	err := failures[0].err
 	if len(failures) > 1 {
 		err = withOtherFailures(err, failures[1:])
 	}
@@ -338,13 +358,23 @@ func (c *Call) Chat(ctx context.Context, req *llm.ChatRequest, emit func(chunk [
 // chat 和 Chat 一样，另外说明出错的来源：upstreamFailure 为 true 表示是这个目标的上游出了问题——连不上、
 // 返回了错误、应答的格式不对——换一个目标可能就成了；为 false 表示是请求本身的问题或者调用方断开了。
 func (c *Call) chat(ctx context.Context, req *llm.ChatRequest, emit func(chunk []byte) error) (upstreamFailure bool, err error) {
-	err = c.provider.Chat(ctx, c.Target.Upstream, req, func(chunk []byte) error {
-		// 给 emit 的错误打上标记：它说明的是调用方的情况，不是上游的问题，不能和上游的错误混在一起处理
+	return settle(c.provider.Chat(ctx, c.Target.Upstream, req, guarded(emit)), c.Target)
+}
+
+// guarded 包一层 emit：给它返回的错误打上标记，说明这是调用方的情况（断开了），不是上游的问题，
+// 不能和上游的错误混在一起处理。
+func guarded(emit func(chunk []byte) error) func(chunk []byte) error {
+	return func(chunk []byte) error {
 		if err := emit(chunk); err != nil {
 			return &emitError{err: err}
 		}
 		return nil
-	})
+	}
+}
+
+// settle 把适配器返回的错误整理成可以交给调用方的错误，并说明是不是这个目标的上游出了问题（换一个目标可能就好了）。
+// emit 自己返回的错误（调用方断开了）原样返回；已经是给调用方的 *llm.Error 也原样返回。这两种都不怪目标。
+func settle(err error, target Target) (upstreamFailure bool, out error) {
 	if err == nil {
 		return false, nil
 	}
@@ -357,7 +387,7 @@ func (c *Call) chat(ctx context.Context, req *llm.ChatRequest, emit func(chunk [
 		return false, err
 	}
 	var ue *upstream.Error
-	return errors.As(err, &ue), c.translate(err)
+	return errors.As(err, &ue), translateUpstream(err, target)
 }
 
 // emitError 标记一个来自 emit 的错误。
@@ -373,13 +403,8 @@ func (e *emitError) Unwrap() error {
 	return e.err
 }
 
-// translate 把上游适配器返回的错误整理成给调用方的错误。
-func (c *Call) translate(err error) error {
-	return translateUpstream(err, c.Target)
-}
-
 // translateUpstream 把上游适配器返回的错误整理成给调用方的错误；target 说明请求发给了谁。
-// 对话和向量共用这一套整理办法。
+// 对话和原样转发的请求共用这一套整理办法。
 func translateUpstream(err error, target Target) error {
 	var ue *upstream.Error
 	if !errors.As(err, &ue) {

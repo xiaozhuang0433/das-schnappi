@@ -42,11 +42,11 @@ func DecodeChatRequest(body []byte) (*llm.ChatRequest, error) {
 	delete(fields, "messages")
 
 	// 没写就是非流式
-	if raw := fields["stream"]; len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &req.Stream); err != nil {
-			return nil, llm.BadParameter("stream", "参数 stream 的类型不对")
-		}
+	stream, err := decodeStream(fields["stream"])
+	if err != nil {
+		return nil, err
 	}
+	req.Stream = stream
 	return req, nil
 }
 
@@ -105,6 +105,18 @@ func decodeObject(body []byte) (map[string]json.RawMessage, error) {
 		return nil, llm.NewError(400, llm.TypeInvalidRequest, "invalid_json", "请求体必须是一个 JSON 对象")
 	}
 	return fields, nil
+}
+
+// decodeStream 取 stream：没写、或者写成 null 就是非流式；类型不对时返回错误。
+func decodeStream(raw json.RawMessage) (bool, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return false, nil
+	}
+	var stream bool
+	if err := json.Unmarshal(raw, &stream); err != nil {
+		return false, llm.BadParameter("stream", "参数 stream 的类型不对")
+	}
+	return stream, nil
 }
 
 // requiredString 取一个必须有、而且得是字符串的字段。

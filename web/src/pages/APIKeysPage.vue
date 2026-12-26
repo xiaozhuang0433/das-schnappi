@@ -126,9 +126,9 @@ onMounted(load);
       <div>
         <h1 class="text-lg font-semibold tracking-tight text-slate-900">调用密钥</h1>
         <p class="mt-1.5 text-[13px] leading-6 text-slate-500 max-w-[52em]">
-          调用对话、向量接口时带上密钥，放在请求头里：<code class="font-mono text-slate-700">Authorization: Bearer &lt;密钥&gt;</code>。
+          调用对话、文本补全、向量接口时带上密钥，放在请求头里：<code class="font-mono text-slate-700">Authorization: Bearer &lt;密钥&gt;</code>。
           一个调用方一个密钥，名称写明给谁、做什么用，它会出现在访问日志里。创建和删除都立即生效，不用重启网关。
-          它和登录账号是两套：登录管控制台，密钥管对话和向量接口，互相不能代替。
+          它和登录账号是两套：登录管控制台，密钥管调用模型的接口，互相不能代替。
         </p>
       </div>
       <button type="button" class="btn btn-primary" @click="openCreate">创建密钥</button>
@@ -186,7 +186,7 @@ onMounted(load);
         <div v-else-if="!keys.length" class="p-6 sm:p-8">
           <h3 class="text-[15px] font-semibold text-slate-900">还没有调用密钥</h3>
           <p class="mt-1.5 text-[13px] leading-6 text-slate-600 max-w-[46em]">
-            一个密钥都没有时，对话和向量接口不校验调用方：任何能访问到网关端口的人都能通过它调用上游的模型，
+            一个密钥都没有时，调用模型的接口不校验调用方：任何能访问到网关端口的人都能通过它调用上游的模型，
             只在本机或可信的内网里这样用。创建一个密钥之后，调用方就必须带上其中一个。
           </p>
           <button type="button" class="btn btn-primary mt-4" @click="openCreate">创建密钥</button>

@@ -25,6 +25,13 @@ import (
 
 // ---- 测试用的假上游 ----
 
+// completeSeen 是假服务收到的一个文本补全请求。
+type completeSeen struct {
+	Model  string
+	Stream bool
+	Body   string
+}
+
 // chatSeen 是假服务收到的一个对话请求：记下足以判断的去向和结构，连同请求体的原文。
 type chatSeen struct {
 	Model  string
@@ -42,16 +49,47 @@ type embedSeen struct {
 
 // fakeChat 是一个讲 OpenAI 格式的假上游（Ollama 的 OpenAI 兼容接口的样子）：
 // /v1/chat/completions 交给 act 应答（没设 act 时正常回答），/v1/embeddings 交给 embed 应答
-// （没设 embed 时每条输入回一条两维的向量），并记下收到的每个请求；/api/tags 报出 models 里的模型名。
+// （没设 embed 时每条输入回一条两维的向量），/v1/completions 交给 complete 应答（没设 complete 时正常回答），
+// 并记下收到的每个请求；/api/tags 报出 models 里的模型名。
 type fakeChat struct {
-	srv    *httptest.Server
-	models []string
-	act    func(w http.ResponseWriter, r *http.Request, req chatSeen)
-	embed  func(w http.ResponseWriter)
+	srv      *httptest.Server
+	models   []string
+	act      func(w http.ResponseWriter, r *http.Request, req chatSeen)
+	embed    func(w http.ResponseWriter)
+	complete func(w http.ResponseWriter, stream bool)
 
-	mu       sync.Mutex
-	got      []chatSeen
-	embedGot []embedSeen
+	mu          sync.Mutex
+	got         []chatSeen
+	embedGot    []embedSeen
+	completeGot []completeSeen
+}
+
+// completions 返回收到的文本补全请求。
+func (f *fakeChat) completions() []completeSeen {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]completeSeen(nil), f.completeGot...)
+}
+
+// serveComplete 应答文本补全请求，并记下收到的请求。
+func (f *fakeChat) serveComplete(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	var req struct {
+		Model  string `json:"model"`
+		Stream bool   `json:"stream"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		replyError(w, http.StatusBadRequest, "请求体不是 JSON: "+err.Error())
+		return
+	}
+	f.mu.Lock()
+	f.completeGot = append(f.completeGot, completeSeen{Model: req.Model, Stream: req.Stream, Body: string(body)})
+	f.mu.Unlock()
+	if f.complete != nil {
+		f.complete(w, req.Stream)
+		return
+	}
+	textReply(w, req.Stream)
 }
 
 func newFakeChat(t *testing.T, act func(w http.ResponseWriter, r *http.Request, req chatSeen), models ...string) *fakeChat {
@@ -78,6 +116,10 @@ func (f *fakeChat) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if r.URL.Path == "/v1/embeddings" {
 		f.serveEmbed(w, r)
+		return
+	}
+	if r.URL.Path == "/v1/completions" {
+		f.serveComplete(w, r)
 		return
 	}
 	if r.URL.Path != "/v1/chat/completions" {
@@ -173,6 +215,43 @@ func embedReply(w http.ResponseWriter, n, dim int) {
 // embedFailWith 让上游的向量接口以某个状态码报错，应答体按 OpenAI 的格式。
 func embedFailWith(status int, message string) func(w http.ResponseWriter) {
 	return func(w http.ResponseWriter) { replyError(w, status, message) }
+}
+
+// textReply 按 OpenAI 的格式回答一段文字：非流式是一个完整的应答，流式是 textLines 那几行。
+func textReply(w http.ResponseWriter, stream bool) {
+	if !stream {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, textCompletion("好的"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, line := range textLines("好的") {
+		fmt.Fprint(w, line)
+	}
+}
+
+// textCompletion 是 OpenAI 格式的非流式文本补全应答：接着写出的文字是 text。
+func textCompletion(text string) string {
+	return `{"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"text":` + quote(text) +
+		`,"index":0,"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}`
+}
+
+// textLines 是 text 的流式写法（OpenAI 的格式）：两段文字、一个收尾的分片、结束标记，每一项是流里的一行。
+func textLines(text string) []string {
+	half := len(text) / 2
+	for half < len(text) && !utf8.RuneStart(text[half]) {
+		half++
+	}
+	chunk := func(piece, finish string) string {
+		return `data: {"id":"cmpl-1","object":"text_completion","model":"m","choices":[{"text":` + piece +
+			`,"index":0,"logprobs":null,"finish_reason":` + finish + `}]}` + "\n"
+	}
+	return []string{
+		chunk(quote(text[:half]), "null"),
+		chunk(quote(text[half:]), "null"),
+		chunk(`""`, `"stop"`),
+		"data: [DONE]\n",
+	}
 }
 
 // chatReply 按 OpenAI 的格式回答一段话：非流式是一个完整的应答，流式是 sseLines 那几行。

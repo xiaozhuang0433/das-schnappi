@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 
@@ -13,8 +14,8 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 )
 
-// 数据面走 Ollama 的 OpenAI 兼容接口（/v1/chat/completions、/v1/embeddings）：请求和应答都是 OpenAI 格式。
-// 网关把请求原样发过去（只换模型名、换成转换之后的消息），应答原样交回来，不解释它。
+// 数据面走 Ollama 的 OpenAI 兼容接口（/v1/chat/completions、/v1/completions、/v1/embeddings）：请求和应答都是 OpenAI 格式。
+// 网关把请求原样发过去（只换模型名，对话还换成转换之后的消息），应答原样交回来，不解释它。
 // 探测、列模型这些管理接口仍然走 Ollama 自己的接口（/api/version、/api/tags），拿得到版本号和模型的详细信息。
 
 // modelClient 是数据面请求用的 client：要等模型加载、生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
@@ -33,39 +34,46 @@ func (p *ollamaProvider) modelClient() *http.Client {
 // emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
 // 请求没有完成时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
 func (p *ollamaProvider) Chat(ctx context.Context, u Upstream, req *llm.ChatRequest, emit func(chunk []byte) error) error {
-	body := openai.EncodeChatRequest(req, req.Model)
+	return p.post(ctx, u, chatPath, "对话响应", openai.EncodeChatRequest(req, req.Model), req.Stream, emit)
+}
+
+// Relay 把向量、文本补全这类原样转发的请求发给上游：只把模型名换成上游那边的，其余的原样发过去；
+// 应答交给 emit（入口协议的格式，原样），网关不解释它。出错的分类和 Chat 一样。
+func (p *ollamaProvider) Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, emit func(chunk []byte) error) error {
+	target, ok := relayPaths[req.Endpoint]
+	if !ok {
+		return fmt.Errorf("没有登记这个接口: %s", req.Endpoint)
+	}
+	return p.post(ctx, u, target.path, target.what, openai.EncodeRelayRequest(req, req.Model), req.Stream, emit)
+}
+
+// chatPath 是对话接口的地址；relayPaths 是各个原样转发的接口的地址，连同出错时对它的应答的叫法。
+const chatPath = "/v1/chat/completions"
+
+var relayPaths = map[llm.Endpoint]struct{ path, what string }{
+	llm.EndpointEmbeddings:  {"/v1/embeddings", "向量响应"},
+	llm.EndpointCompletions: {"/v1/completions", "补全响应"},
+}
+
+// post 把请求体发给上游的一个 OpenAI 格式接口，应答交给 emit：非流式是完整的应答体，交一次；流式每读到一行交一次。
+func (p *ollamaProvider) post(ctx context.Context, u Upstream, path, what string, body []byte, stream bool, emit func(chunk []byte) error) error {
 	accept := "application/json"
-	if req.Stream {
+	if stream {
 		accept = "text/event-stream"
 	}
-	resp, err := p.send(p.modelClient(), ctx, u, http.MethodPost, "/v1/chat/completions", body, accept)
+	resp, err := p.send(p.modelClient(), ctx, u, http.MethodPost, path, body, accept)
 	if err != nil {
 		return err
 	}
 	defer resp.Close()
-	if !req.Stream {
-		out, err := readReply(resp, "对话响应")
+	if !stream {
+		out, err := readReply(resp, what)
 		if err != nil {
 			return readFailure(ctx, err)
 		}
 		return emit(out)
 	}
 	return relayStream(ctx, resp, emit)
-}
-
-// Embed 把向量请求发给上游，返回原样的应答体（入口协议的格式），网关不解释它。
-func (p *ollamaProvider) Embed(ctx context.Context, u Upstream, req *llm.EmbedRequest) ([]byte, error) {
-	body := openai.EncodeEmbedRequest(req, req.Model)
-	resp, err := p.send(p.modelClient(), ctx, u, http.MethodPost, "/v1/embeddings", body, "application/json")
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Close()
-	out, err := readReply(resp, "向量响应")
-	if err != nil {
-		return nil, readFailure(ctx, err)
-	}
-	return out, nil
 }
 
 // relayStream 一行一行地转交上游的流，不攒、不改。

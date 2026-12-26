@@ -18,7 +18,7 @@ type Provider interface {
 }
 
 // ChatProvider 是支持对话的上游适配器。对话是单独的接口：不是每类上游都有对话能力（比如只提供向量接口的）。
-// 向量同理，见 EmbedProvider。
+// 向量这类原样转发的接口同理，见 RelayProvider。
 type ChatProvider interface {
 	// Chat 向上游发起一次对话。非流式时把完整的应答体交给 emit 一次；流式时每读到一段就交给 emit，读到哪里交到哪里。
 	// 应答是上游的原样应答（入口协议的格式），入口那一层原样交回调用方，网关不解释它。
@@ -37,21 +37,24 @@ func ChatProviderFor(u Upstream) (ChatProvider, bool) {
 	return chat, ok
 }
 
-// EmbedProvider 是支持向量的上游适配器。向量和对话一样是单独的接口：不是每类上游都有这个能力。
-type EmbedProvider interface {
-	// Embed 把向量请求发给上游，返回上游的原样应答体。
-	// 出错时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
-	Embed(ctx context.Context, u Upstream, req *llm.EmbedRequest) ([]byte, error)
+// RelayProvider 是支持原样转发的上游适配器：向量、文本补全这类接口，网关不解释请求的正文，应答也原样交回。
+// 和对话一样是单独的接口：不是每类上游都有这个能力。
+type RelayProvider interface {
+	// Relay 把请求发给上游。非流式时把完整的应答体交给 emit 一次；流式时每读到一行交给 emit，读到哪里交到哪里。
+	// 应答是上游的原样应答（入口协议的格式），入口那一层原样交回调用方，网关不解释它。
+	// emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
+	// 请求没有完成时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
+	Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, emit func(chunk []byte) error) error
 }
 
-// EmbedProviderFor 返回这类上游的向量适配器；这类上游不支持向量时 ok 为 false。
-func EmbedProviderFor(u Upstream) (EmbedProvider, bool) {
+// RelayProviderFor 返回这类上游的原样转发适配器；这类上游不支持时 ok 为 false。
+func RelayProviderFor(u Upstream) (RelayProvider, bool) {
 	provider, ok := providers[u.Type]
 	if !ok {
 		return nil, false
 	}
-	embed, ok := provider.(EmbedProvider)
-	return embed, ok
+	relay, ok := provider.(RelayProvider)
+	return relay, ok
 }
 
 // providerTimeout 是管理类请求（探测、列模型）的最长等待时间。

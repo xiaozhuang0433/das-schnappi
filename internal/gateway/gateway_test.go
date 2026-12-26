@@ -297,7 +297,7 @@ func TestModel_RouteWinsOverSameNamedModel(t *testing.T) {
 	}
 }
 
-func TestCall_TranslatesUpstreamErrors(t *testing.T) {
+func TestTranslateUpstream(t *testing.T) {
 	call := &Call{Target: Target{Upstream: upstream.Upstream{ID: "gpu"}, Model: "qwen2.5:7b"}}
 
 	tests := []struct {
@@ -319,7 +319,7 @@ func TestCall_TranslatesUpstreamErrors(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := call.translate(tt.err)
+			err := translateUpstream(tt.err, call.Target)
 
 			wantError(t, err, tt.status, tt.code)
 			var e *llm.Error
