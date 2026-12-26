@@ -186,6 +186,9 @@
 做下来每一项 OpenAI 的能力都要在网关里翻译一遍（工具调用做了一整套，思考内容还得再做），2026-12-25 按你的意思换成了它的 OpenAI 兼容接口，
 网关只做转换和转发（见第 9 节）。原生接口特有的 `keep_alive`、`options` 因此用不上了；上表第一阶段里的「出口：Ollama 原生接口」是当时的情况。
 
+**入口在 2026-12-26 补齐了一批**（见第 9 节「接口补齐」）：Anthropic 格式的对话、Ollama 原生格式的七个接口做完了，第四阶段里的「入口增加 Anthropic / Ollama 原生格式」
+算做完了；另外补了重排、音频这些 OpenAI 写法的接口。Gemini 和别的协议的出口还没有。
+
 ## 8. 暂不做的事
 
 - 不做模型推理本身，不做 RAG、Agent 编排、知识库。
@@ -272,16 +275,32 @@
 - **开源，许可证用 MIT（2026-12-26）**：你说「先做 README 的 MIT 协议」。许可证全文在仓库根目录的 `LICENSE`，版权人写的是 GitHub 的用户名。
   README 放在 `docs/` 下（GitHub 的项目首页认根目录、`docs/`、`.github/` 这三处的 README），只写「是什么、怎么跑起来、有哪些接口」，
   细节仍然在这两份文档里。
+- **接口补齐（2026-12-26）**：你说「这几个接口也做了吧，如果上游，比如 ollama 没有那就返回不支持」。按「重排和不支持时的应答 → Anthropic 格式的对话 →
+  音频 → Ollama 原生入口」的顺序做了四个。都是薄转发，和前面的接口走同一条链路（选去处、换目标、写应答是共用的一段）：
+  - **重排 `POST /v1/rerank`**（写法沿用 Cohere、vLLM 的），连同「上游没有这个接口」时的应答：网关不发请求，回 501（`unsupported_upstream`）。
+    Ollama 没有重排，所以接到有重排的上游之前它一直是 501；做它的用意是把接口的形状定下来。顺带把「上游的类型没有某个能力」从 500 改成了 501。
+  - **Anthropic 格式的对话 `POST /v1/messages`**：Claude Code 这类工具把 base URL 指到网关就能用；应答和错误都按 Anthropic 的写法，密钥也认 `x-api-key`。
+  - **音频三个**（OpenAI 的写法）：`POST /v1/audio/speech`（语音合成，交回音频）、`/v1/audio/transcriptions`（语音转文字）、`/v1/audio/translations`（语音翻译）。
+  - **Ollama 原生格式的入口**：开放到哪一步是你选的——对话、生成、向量、查模型。开放了 `POST /api/chat`、`/api/generate`、`/api/embed`、`/api/show` 和
+    `GET /api/tags`、`/api/version`、`/api/ps`；管理模型的（pull、push、create、delete、copy）不开放，照旧 404。
+    `/api/tags` 列的是网关自己对外提供的模型（路由在前），`/api/version` 报的是上游的版本号。
+  下面几条取舍是我先定的，用下来不合适随时改：
+  - Ollama 原生格式的入口也是薄转发，**它的 `messages` 没有过转换规则**（和 Anthropic 格式的对话、Responses 的 `input` 一样，等你定，见下面「仍待确认」第 2 项）。
+    实测的代价：Ollama 写法的对话里 system 排在 user 后面时，Ollama 自己回 500「System message must be at the beginning」，经网关是 502；
+    同样的消息走 `/v1/chat/completions` 会被 `system-first` 规则修好。
+  - Ollama 原生格式的接口里，网关不要求 `messages`、`prompt`、`input` 在不在（Ollama 自己就收不带它们的请求，用来加载模型）；`stream` 没写时算流式（Ollama 的默认值）。
+  - 音频的请求体上限是 32 MB；语音合成中途出错时直接断开连接（音频里写不进错误）。
+  - OpenAI 自己已经把 `/v1/audio/translations` 标成弃用（2027 年 2 月 26 日下线），Ollama 的兼容接口里还有，网关照 Ollama 的开。
 - 其余几项按本文的默认理解执行，有出入随时改：「出口」指网关调用上游的适配器；入口以 OpenAI 兼容为主；不兼容的消息结构默认自动修正并记录，语义会丢失时才拒绝。
 
 ### 仍待确认
 
 1. **使用场景**：个人自用、团队内部，还是对外提供服务？大致并发规模？
-2. **Ollama 原生格式作为入口**：是否需要让现有的 Ollama 客户端无感切换到网关？
-   不做透传，所以要做的话是在网关里开发一组 Ollama 原生格式的入口接口，同样走中间格式和转换规则，不是把请求原样转给上游。
-   下一个要开发的接口是哪一个（Ollama 原生入口、重排、音频的转写和合成），还等你定。
-   另有两件等你拿主意：Responses 的 `input` 要不要也过转换规则（要的话先把规则扩到认识它的条目）；
-   Ollama 原生入口要做的话，开放它的哪几个接口。
+2. **消息结构转换要不要管到别的入口**：现在只有 OpenAI 写法的对话接口（`/v1/chat/completions`）的 `messages` 过转换规则。
+   Anthropic 格式的对话（`/v1/messages`）、Ollama 写法的对话（`/api/chat`）、Responses 的 `input` 都是原样交给上游，等你定。
+   要让规则也管它们，得先把规则扩到认识各自的写法：Ollama 写法的消息和对话接口的差不多，好办；Anthropic 的内容块、Responses 的条目要多做一些。
+   实测的代价见上面「接口补齐」那一条。
+   （Ollama 原生格式的入口 2026-12-26 做了，开放到哪一步已经定了，见上面「接口补齐」。）
    对话接口里图片、按 JSON Schema 输出、思考内容现在都是原样交给上游了，缺的是拿支持它们的真实模型验一遍。
 
 （原来列在这里的「要不要在页面上管理账号和密钥」「配置放在哪里」两项，2026-12-24 定下来了，见上面的「已确认」。）

@@ -129,7 +129,7 @@ func reportConfig(logger *slog.Logger, st *store.Store, sv *settings.Service) {
 		}
 	}
 	if !sv.Keys().Enabled() {
-		logger.Warn("还没有调用密钥，调用模型的接口（/v1/…）没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型",
+		logger.Warn("还没有调用密钥，调用模型的接口（/v1/… 和 /api/chat 这些）没有鉴权：能访问到这个端口的人，都能通过网关调用上游的模型",
 			"hint", "在控制台的「调用密钥」页创建")
 	}
 }

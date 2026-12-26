@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -384,8 +385,10 @@ func TestSpeech_UpstreamErrors(t *testing.T) {
 // 音频写到一半上游断了：已经交出去的收不回来，流里也写不进错误，网关直接断开和调用方的连接，
 // 让调用方知道这段音频不完整（读响应体时报错），而不是拿到一个看着完整的 200。
 func TestSpeech_StreamBreaks(t *testing.T) {
-	f := newFakeOllama(t)
-	srv := httptest.NewServer(newProxyServer(t, f).Handler())
+	var logs bytes.Buffer
+	s := newProxyServer(t, newFakeOllama(t))
+	s.logger = slog.New(slog.NewTextHandler(&logs, nil))
+	srv := httptest.NewServer(s.Handler())
 	t.Cleanup(srv.Close)
 
 	resp, err := srv.Client().Post(srv.URL+speechPath, "application/json", strings.NewReader(`{"model":"cut-stream","input":"你好"}`))
@@ -403,6 +406,27 @@ func TestSpeech_StreamBreaks(t *testing.T) {
 	}
 	if !bytes.Equal(body, audioBytes[:5000]) {
 		t.Errorf("断之前交出去的应是前 5000 个字节，实际 %d 个", len(body))
+	}
+
+	// 日志是处理请求的那个 goroutine 写的：等它退出来再读（Close 会等在途的请求处理完），不然两边没有先后关系
+	srv.Close()
+
+	// 日志：一条转发失败（原因里带着断开的来历），一条访问日志（响应头已经发出去了，状态码仍是 200）
+	var failed, request string
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "msg=转发失败") {
+			failed = line
+		}
+		if strings.Contains(line, `msg="HTTP 请求"`) && strings.Contains(line, "path="+speechPath) {
+			request = line
+		}
+	}
+	if !strings.Contains(failed, "level=ERROR") || !strings.Contains(failed, "unexpected EOF") {
+		t.Errorf("应记一条转发失败的日志，带着断开的来历，实际:\n%s", failed)
+	}
+	// 响应是中途中止的（panic(http.ErrAbortHandler)），访问日志不能跟着丢
+	if !strings.Contains(request, "status=200") || !strings.Contains(request, "requestId="+resp.Header.Get("X-Request-Id")) {
+		t.Errorf("中止的响应也要留下访问日志（状态码仍是 200，带着请求 ID），实际:\n%s", request)
 	}
 }
 

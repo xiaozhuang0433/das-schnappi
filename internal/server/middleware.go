@@ -68,36 +68,43 @@ func (s *Server) withLogging(next http.Handler) http.Handler {
 
 		rec := &statusRecorder{ResponseWriter: w}
 		start := time.Now()
+		// 访问日志放在 defer 里：处理函数中途中止一个已经开始的响应时（语音合成写到一半上游断了，见 writeForwardError），
+		// 按 net/http 的约定 panic(http.ErrAbortHandler)，栈一路退出去；不放在 defer 里，这一次请求就不会留下访问日志
+		defer func() { s.logAccess(r, rec, info, start) }()
 		next.ServeHTTP(rec, r)
-
-		status := rec.status
-		if status == 0 {
-			status = http.StatusOK
-		}
-		level := slog.LevelInfo
-		switch {
-		case status >= http.StatusInternalServerError:
-			level = slog.LevelError
-		case r.URL.Path == healthPath:
-			// 存活探测很频繁，只在 debug 级别记录
-			level = slog.LevelDebug
-		}
-		if s.logger.Enabled(r.Context(), level) {
-			// 耗时用毫秒：slog 的 JSON 输出会把 time.Duration 写成纳秒整数，不好读
-			attrs := []slog.Attr{
-				slog.String("requestId", info.id),
-				slog.String("method", r.Method),
-				slog.String("path", r.URL.Path),
-				slog.Int("status", status),
-				slog.Float64("durationMs", millis(time.Since(start))),
-				slog.String("remote", r.RemoteAddr),
-			}
-			if info.caller != "" {
-				attrs = append(attrs, slog.String("caller", info.caller))
-			}
-			s.logger.LogAttrs(r.Context(), level, "HTTP 请求", attrs...)
-		}
 	})
+}
+
+// logAccess 记一条访问日志：请求方法、地址、状态码、耗时，带着用的是哪个调用密钥。
+// 请求本身出错（5xx）记 error，存活探测只在 debug 级别记录，其余记 info。
+func (s *Server) logAccess(r *http.Request, rec *statusRecorder, info *requestInfo, start time.Time) {
+	status := rec.status
+	if status == 0 {
+		status = http.StatusOK
+	}
+	level := slog.LevelInfo
+	switch {
+	case status >= http.StatusInternalServerError:
+		level = slog.LevelError
+	case r.URL.Path == healthPath:
+		// 存活探测很频繁，只在 debug 级别记录
+		level = slog.LevelDebug
+	}
+	if s.logger.Enabled(r.Context(), level) {
+		// 耗时用毫秒：slog 的 JSON 输出会把 time.Duration 写成纳秒整数，不好读
+		attrs := []slog.Attr{
+			slog.String("requestId", info.id),
+			slog.String("method", r.Method),
+			slog.String("path", r.URL.Path),
+			slog.Int("status", status),
+			slog.Float64("durationMs", millis(time.Since(start))),
+			slog.String("remote", r.RemoteAddr),
+		}
+		if info.caller != "" {
+			attrs = append(attrs, slog.String("caller", info.caller))
+		}
+		s.logger.LogAttrs(r.Context(), level, "HTTP 请求", attrs...)
+	}
 }
 
 // withRecovery 把处理请求时的 panic 转成 500 响应并记下堆栈，避免整个进程退出。
