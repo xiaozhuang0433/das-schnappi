@@ -7,10 +7,10 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 )
 
-// DecodeRelayRequest 把 OpenAI 格式的向量、文本补全请求体解析成中间格式。
+// DecodeRelayRequest 把 OpenAI 格式的向量、文本补全、Responses 请求体解析成中间格式。
 //
 // 和对话请求一样，网关只看 model（选去处）、stream（怎么转发应答；向量不是流式的，这一样它不看），
-// 以及这个接口必有的一样在不在：向量是 input，文本补全是 prompt。
+// 以及这个接口必有的一样在不在：向量和 Responses 是 input，文本补全是 prompt。
 // 这些怎么写、其余的参数网关都不解释：原样留在 Fields 里，转发时带给上游，由上游决定支不支持。
 func DecodeRelayRequest(body []byte, endpoint llm.Endpoint) (*llm.RelayRequest, error) {
 	fields, err := decodeObject(body)
@@ -42,6 +42,10 @@ func DecodeRelayRequest(body []byte, endpoint llm.Endpoint) (*llm.RelayRequest, 
 	case llm.EndpointCompletions:
 		if raw := fields["prompt"]; len(raw) == 0 || string(raw) == "null" {
 			return nil, llm.BadParameter("prompt", "必须提供 prompt")
+		}
+	case llm.EndpointResponses:
+		if raw := fields["input"]; len(raw) == 0 || string(raw) == "null" {
+			return nil, llm.BadParameter("input", "必须提供 input")
 		}
 	}
 	return req, nil

@@ -510,3 +510,144 @@ func TestRelay_Completions_CallerGoneMidStream(t *testing.T) {
 		t.Errorf("emit 报错后应立即停止、不换目标，实际交了 %d 段，上游 b 收到 %d 个请求", seen, len(b.completions()))
 	}
 }
+
+// ---- Responses ----
+
+// responsesReq 写一个 Responses 请求的简写。
+func responsesReq(model string, stream bool) *llm.RelayRequest {
+	return &llm.RelayRequest{Endpoint: llm.EndpointResponses, Model: model, Stream: stream,
+		Fields: map[string]json.RawMessage{"input": []byte(`"你好"`), "instructions": []byte(`"请简短回答"`)}}
+}
+
+// 非流式：response 对象原样交给调用方；流式：一个个事件原样交给调用方。模型名是目标那边的，请求里别的字段原样带到。
+func TestRelay_Responses(t *testing.T) {
+	f := newFakeChat(t, nil, "m")
+	s := newRouted(t, nil, []upstream.Upstream{f.upstream("a")},
+		routing.Route{Name: "chat", Targets: []routing.Target{target("a", "real-model", 1)}})
+
+	_, body, err := relayOnce(context.Background(), s, responsesReq("chat", false), "")
+	if err != nil {
+		t.Fatalf("非流式：Relay() 报错: %v", err)
+	}
+	if body != responseObject("好的") {
+		t.Errorf("非流式：应答应原样交回，实际 %s", body)
+	}
+
+	var out relayOutput
+	call, err := s.Relay(context.Background(), responsesReq("chat", true), "", out.emit)
+	if err != nil {
+		t.Fatalf("流式：Relay() 报错: %v", err)
+	}
+	if out.body() != strings.Join(responseLines("好的"), "") {
+		t.Errorf("流式：每个事件应原样交给调用方，实际 %q", out.chunks)
+	}
+	if call == nil || call.Target.Model != "real-model" {
+		t.Errorf("应答的目标不符合预期，实际 %+v", call)
+	}
+	want := `{"input":"你好","instructions":"请简短回答","model":"real-model"}`
+	if got := f.responses(); len(got) != 2 || got[0].Body != want || got[1].Body != want[:len(want)-1]+`,"stream":true}` {
+		t.Errorf("上游收到的请求不符合预期: %+v", got)
+	}
+	if records := s.Records(); len(records) != 0 {
+		t.Errorf("原样转发的请求不应留转换记录，实际 %+v", records)
+	}
+}
+
+// 排在前面的目标在开工之前失败时换下一个：非流式的应答是一个失败的 response、流式的第一个事件就是错误，都算。
+func TestRelay_Responses_Failover(t *testing.T) {
+	failedEvent := func(w http.ResponseWriter, _ bool) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"模型加载失败\"}\n\n")
+	}
+	tests := []struct {
+		name  string
+		first func(w http.ResponseWriter, stream bool)
+	}{
+		{"上游找不到模型", func(w http.ResponseWriter, _ bool) { replyError(w, http.StatusNotFound, "model 'chat' not found") }},
+		{"应答是一个失败的 response", func(w http.ResponseWriter, _ bool) {
+			fmt.Fprint(w, `{"id":"resp-1","object":"response","status":"failed","error":{"code":"server_error","message":"模型加载失败"}}`)
+		}},
+		{"应答的格式不对", func(w http.ResponseWriter, _ bool) { _, _ = w.Write([]byte("<html>502 Bad Gateway</html>")) }},
+		{"流的第一行就是一条错误", failedEvent},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			name := tt.name
+			if stream {
+				name += "（流式请求）"
+			}
+			t.Run(name, func(t *testing.T) {
+				a := newFakeChat(t, nil, "m")
+				a.respond = tt.first
+				b := newFakeChat(t, nil, "m")
+				s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+					routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1)}})
+				var out relayOutput
+
+				call, err := s.Relay(context.Background(), responsesReq("chat", stream), "", out.emit)
+
+				if err != nil {
+					t.Fatalf("换到下一个目标后应成功，实际报错: %v", err)
+				}
+				if call == nil || call.Target.Upstream.ID != "b" {
+					t.Fatalf("应由上游 b 应答，实际 %+v", call)
+				}
+				if got := b.responses(); len(got) != 1 || got[0].Stream != stream {
+					t.Errorf("上游 b 应收到 1 个请求，实际 %+v", got)
+				}
+				want := responseObject("好的")
+				if stream {
+					want = strings.Join(responseLines("好的"), "")
+				}
+				if out.body() != want {
+					t.Errorf("调用方只应看到 b 的输出:\n实际 %q\n期望 %q", out.body(), want)
+				}
+			})
+		}
+	}
+}
+
+// 已经给调用方写出过内容之后，目标再失败就不换了：流到一半以一个失败的事件收尾，或者没有收尾就断了。
+func TestRelay_Responses_NoFailoverAfterOutput(t *testing.T) {
+	// 两种情形都是输出了一个事件之后出的事
+	said := strings.Join(responseLines("说了一半")[:3], "")
+	tests := []struct {
+		name   string
+		stream string
+		inText string
+	}{
+		{"没有收尾就断了", said, "没有收尾事件"},
+		{"以失败的收尾事件结束", said +
+			"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"context canceled\"}}}\n\n",
+			"context canceled"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a := newFakeChat(t, nil, "m")
+			a.respond = func(w http.ResponseWriter, _ bool) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				fmt.Fprint(w, tt.stream)
+			}
+			b := newFakeChat(t, nil, "m")
+			s := newRouted(t, func(int) int { return 0 }, []upstream.Upstream{a.upstream("a"), b.upstream("b")},
+				routing.Route{Name: "chat", Targets: []routing.Target{target("a", "", 1), target("b", "", 1)}})
+			var out relayOutput
+
+			call, err := s.Relay(context.Background(), responsesReq("chat", true), "", out.emit)
+
+			if err == nil || !strings.Contains(err.Error(), tt.inText) {
+				t.Errorf("应报错并带上原因 %q，实际 %v", tt.inText, err)
+			}
+			if call == nil || call.Target.Upstream.ID != "a" {
+				t.Errorf("应返回失败的那一次（上游 a），实际 %+v", call)
+			}
+			if len(b.responses()) != 0 {
+				t.Errorf("已经写出过内容之后不应再试别的目标，实际上游 b 收到 %d 个请求", len(b.responses()))
+			}
+			// 断掉或者报错之前的内容原样交给了调用方；报错的那个事件没有
+			if out.body() != said {
+				t.Errorf("已经写出去的内容应原样交给调用方，实际 %q", out.body())
+			}
+		})
+	}
+}

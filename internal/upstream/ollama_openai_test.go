@@ -391,7 +391,7 @@ func TestRelayStream_Disconnect(t *testing.T) {
 		emit, chunks := collectChunks()
 		reader := io.MultiReader(strings.NewReader(strings.Join(streamReply, "")), iotest.ErrReader(cut))
 
-		err := relayStream(context.Background(), reader, emit)
+		err := relayStream(context.Background(), reader, emit, dataStream)
 
 		if err != nil || len(chunks()) != len(streamReply) {
 			t.Errorf("结束后断开应算成功，实际 err=%v，交出 %d 段", err, len(chunks()))
@@ -401,7 +401,7 @@ func TestRelayStream_Disconnect(t *testing.T) {
 		emit, chunks := collectChunks()
 		reader := io.MultiReader(strings.NewReader(streamReply[0]+streamReply[1]), iotest.ErrReader(cut))
 
-		err := relayStream(context.Background(), reader, emit)
+		err := relayStream(context.Background(), reader, emit, dataStream)
 
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), cut.Error()) || len(chunks()) != 2 {
@@ -616,6 +616,244 @@ func TestOllamaProvider_Relay_Completions(t *testing.T) {
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "断了") || len(chunks()) != 2 {
 			t.Errorf("不符合预期: %v（交出了 %d 段）", err, len(chunks()))
+		}
+	})
+}
+
+// responsesReq 解析一个 Responses 请求。出错时让测试停下来。
+func responsesReq(t *testing.T, body string) *llm.RelayRequest {
+	t.Helper()
+	req, err := openai.DecodeRelayRequest([]byte(body), llm.EndpointResponses)
+	if err != nil {
+		t.Fatalf("DecodeRelayRequest() 报错: %v", err)
+	}
+	return req
+}
+
+// responseLines 是一份 Responses 的流式应答（OpenAI 的写法），每一项是流里的一行：
+// 每个事件是 event: 一行、data: 一行、空一行；没有结束标记，以 response.completed 收尾。
+var responseLines = []string{
+	"event: response.created\n",
+	`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-1","object":"response","status":"in_progress","model":"m","output":[],"error":null}}` + "\n",
+	"\n",
+	"event: response.output_text.delta\n",
+	`data: {"type":"response.output_text.delta","sequence_number":1,"item_id":"msg-1","output_index":0,"content_index":0,"delta":"你好"}` + "\n",
+	"\n",
+	"event: response.completed\n",
+	`data: {"type":"response.completed","sequence_number":2,"response":{"id":"resp-1","object":"response","status":"completed","model":"m","output":[{"id":"msg-1","type":"message","role":"assistant","content":[{"type":"output_text","text":"你好"}]}],"error":null,"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}}` + "\n",
+	"\n",
+}
+
+// relayStreamText 让假上游以事件流应答 text，适配器把它交给 emit。返回错误和交给 emit 的全部内容（拼起来）。
+func relayStreamText(t *testing.T, text string) (error, string) {
+	t.Helper()
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		io.WriteString(w, text)
+	})
+	emit, chunks := collectChunks()
+	err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+	var out strings.Builder
+	for _, c := range chunks() {
+		out.Write(c)
+	}
+	return err, out.String()
+}
+
+func TestOllamaProvider_Relay_Responses(t *testing.T) {
+	t.Run("非流式", func(t *testing.T) {
+		const reply = `{"id":"resp-1","object":"response","created_at":1798600000,"status":"completed","model":"m","output":[{"id":"msg-1","type":"message","status":"completed","role":"assistant","content":[{"type":"output_text","text":"你好","annotations":[]}]}],"error":null,"usage":{"input_tokens":5,"output_tokens":2,"total_tokens":7}}`
+		var gotMethod, gotPath, gotAccept string
+		var gotBody []byte
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+			gotMethod, gotPath, gotAccept = r.Method, r.URL.Path, r.Header.Get("Accept")
+			gotBody, _ = io.ReadAll(r.Body)
+			io.WriteString(w, reply)
+		})
+		req := responsesReq(t, `{"model":"m", "input": [{"role": "user", "content": "你好"}], "instructions": "请简短", "max_output_tokens": 32, "reasoning": {"effort": "low"}}`)
+
+		got, err := relayAll(context.Background(), p, u, req)
+
+		if err != nil {
+			t.Fatalf("Relay() 报错: %v", err)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/v1/responses" || gotAccept != "application/json" {
+			t.Errorf("请求应为 POST /v1/responses（JSON），实际 %s %s（Accept %s）", gotMethod, gotPath, gotAccept)
+		}
+		// 参数原样带到：值里面的写法照抄
+		want := `{"input":[{"role": "user", "content": "你好"}],"instructions":"请简短","max_output_tokens":32,"model":"m","reasoning":{"effort": "low"}}`
+		if string(gotBody) != want {
+			t.Errorf("发给上游的请求体不符合预期:\n实际 %s\n期望 %s", gotBody, want)
+		}
+		if got != reply {
+			t.Errorf("应答应原样交出去，实际 %s", got)
+		}
+	})
+
+	// 状态码是 200、应答体是一个 response 对象，但它的 status 是 failed、带着 error：按上游出错处理
+	failed := `{"id":"resp-1","object":"response","status":"failed","model":"m","output":[],"error":{"code":"server_error","message":"模型加载失败"}}`
+	t.Run("非流式：失败的 response", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, failed) })
+
+		_, err := relayAll(context.Background(), p, u, responsesReq(t, `{"model":"m","input":"hi"}`))
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.Status != 0 || e.UpstreamMessage == "" || !strings.Contains(e.UpstreamMessage, "模型加载失败") {
+			t.Errorf("不符合预期: %#v", err)
+		}
+	})
+
+	t.Run("流式：逐行原样交出", func(t *testing.T) {
+		var gotAccept string
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+			gotAccept = r.Header.Get("Accept")
+			w.Header().Set("Content-Type", "text/event-stream")
+			for _, line := range responseLines {
+				io.WriteString(w, line)
+			}
+		})
+		emit, chunks := collectChunks()
+
+		err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+
+		if err != nil {
+			t.Fatalf("Relay() 报错: %v", err)
+		}
+		if gotAccept != "text/event-stream" {
+			t.Errorf("流式请求的 Accept 应是 text/event-stream，实际 %s", gotAccept)
+		}
+		// 内容逐字节相同：event: 行和它的数据行是攒在一起交的，空行自己交
+		var got strings.Builder
+		for _, c := range chunks() {
+			got.Write(c)
+		}
+		if got.String() != strings.Join(responseLines, "") {
+			t.Errorf("流应原样交出，实际 %q", got.String())
+		}
+		if len(chunks()) != 6 {
+			t.Errorf("三个事件（各两行）加三个空行应交 6 次，实际 %d 次", len(chunks()))
+		}
+	})
+
+	t.Run("流式：response.incomplete 也是收尾", func(t *testing.T) {
+		lines := append([]string{}, responseLines[:6]...)
+		lines = append(lines, strings.Replace(responseLines[6], "response.completed", "response.incomplete", 1),
+			strings.Replace(responseLines[7], "response.completed", "response.incomplete", 1), responseLines[8])
+		err, got := relayStreamText(t, strings.Join(lines, ""))
+
+		if err != nil || got != strings.Join(lines, "") {
+			t.Errorf("以 response.incomplete 收尾应算完整，实际 err=%v，交出 %q", err, got)
+		}
+	})
+
+	// 上游在流里报错：一个 error 事件，或者一个失败的收尾事件。
+	// 第一个事件就是错误时还什么都没交出去；输出过内容之后，报错的那个事件（连同它的 event: 行）不交出去，之前交出去的收不回来。
+	created := responseLines[0] + responseLines[1]
+	streamErrors := []struct {
+		name    string
+		text    string // 第一个事件之后的内容
+		inText  string
+		emitted string // 应当交出去的全部内容
+	}{
+		{"失败事件：第一个事件就是它", "", "模型加载失败", ""},
+		{"失败事件：输出过内容之后", strings.Join(responseLines[2:6], ""), "context canceled", created + strings.Join(responseLines[2:6], "")},
+		{"错误事件：说明在顶层", created, "The server had an error", created + created},
+		{"错误事件：说明在 error 里面", created, "慢一点", created + created},
+		{"对话那一种写法的错误", created, "模型加载失败", created + created},
+	}
+	firstFailed := "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":0,\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"模型加载失败\"}}}\n\n"
+	failedEvent := "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":9,\"response\":{\"status\":\"failed\",\"error\":{\"code\":\"server_error\",\"message\":\"context canceled\"}}}\n\n"
+	flatError := "event: error\ndata: {\"type\":\"error\",\"code\":\"server_error\",\"message\":\"The server had an error\",\"param\":null,\"sequence_number\":3}\n\n"
+	nestedError := "event: error\ndata: {\"type\":\"error\",\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"慢一点\"},\"sequence_number\":3}\n\n"
+	chatError := "data: {\"error\":{\"message\":\"模型加载失败\",\"type\":\"api_error\"}}\n\n"
+	replies := map[string]string{
+		"失败事件：第一个事件就是它":     firstFailed,
+		"失败事件：输出过内容之后":      failedEvent,
+		"错误事件：说明在顶层":        flatError,
+		"错误事件：说明在 error 里面": nestedError,
+		"对话那一种写法的错误":        chatError,
+	}
+	for _, tt := range streamErrors {
+		t.Run("流式："+tt.name, func(t *testing.T) {
+			err, got := relayStreamText(t, tt.emitted+replies[tt.name])
+
+			var e *Error
+			if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || !strings.Contains(e.UpstreamMessage, tt.inText) {
+				t.Errorf("应按上游出错处理并带上上游的说明，实际 %#v", err)
+			}
+			// 报错的那一个事件不交出去
+			if got != tt.emitted {
+				t.Errorf("交出去的内容不符合预期:\n实际 %q\n期望 %q", got, tt.emitted)
+			}
+		})
+	}
+
+	t.Run("流式：报错的事件里没写原因", func(t *testing.T) {
+		for _, reply := range []string{
+			"event: error\ndata: {\"type\":\"error\",\"sequence_number\":3}\n\n",
+			"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}\n\n",
+		} {
+			err, got := relayStreamText(t, strings.Join(responseLines, "")+reply)
+
+			var e *Error
+			// 流已经收尾过了，之后再来的错误事件照样按上游出错处理
+			if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || !strings.Contains(err.Error(), "上游没有说明原因") {
+				t.Errorf("应按上游出错处理、说明上游没给原因，实际 %#v", err)
+			}
+			if got != strings.Join(responseLines, "") {
+				t.Errorf("之前的内容应原样交出，实际 %q", got)
+			}
+		}
+	})
+
+	t.Run("流式：没有收尾就断了", func(t *testing.T) {
+		err, got := relayStreamText(t, strings.Join(responseLines[:6], ""))
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "没有收尾事件") || got != strings.Join(responseLines[:6], "") {
+			t.Errorf("不符合预期: %v（交出了 %q）", err, got)
+		}
+	})
+
+	t.Run("流式：读到一个事件的开头就断了", func(t *testing.T) {
+		err, got := relayStreamText(t, strings.Join(responseLines[:7], ""))
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || got != strings.Join(responseLines[:7], "") {
+			t.Errorf("不符合预期: %v（交出了 %q）", err, got)
+		}
+	})
+
+	t.Run("流式：收尾之后断开", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			io.WriteString(w, strings.Join(responseLines, ""))
+			// 收尾已经交出去了，之后把连接掐断
+			w.(http.Flusher).Flush()
+			panic(http.ErrAbortHandler)
+		})
+		emit, chunks := collectChunks()
+
+		err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+
+		var got strings.Builder
+		for _, c := range chunks() {
+			got.Write(c)
+		}
+		if err != nil || got.String() != strings.Join(responseLines, "") {
+			t.Errorf("收尾之后断开应算成功，实际 err=%v，交出 %q", err, got.String())
+		}
+	})
+
+	t.Run("流式：第一行不是事件流", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "<html>登录页</html>\n") })
+		emit, chunks := collectChunks()
+
+		err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || len(chunks()) != 0 {
+			t.Errorf("不符合预期: %#v", err)
 		}
 	})
 }

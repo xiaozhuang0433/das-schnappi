@@ -25,8 +25,8 @@ import (
 
 // ---- 测试用的假上游 ----
 
-// completeSeen 是假服务收到的一个文本补全请求。
-type completeSeen struct {
+// relaySeen 是假服务收到的一个原样转发请求（文本补全、Responses）。
+type relaySeen struct {
 	Model  string
 	Stream bool
 	Body   string
@@ -49,30 +49,32 @@ type embedSeen struct {
 
 // fakeChat 是一个讲 OpenAI 格式的假上游（Ollama 的 OpenAI 兼容接口的样子）：
 // /v1/chat/completions 交给 act 应答（没设 act 时正常回答），/v1/embeddings 交给 embed 应答
-// （没设 embed 时每条输入回一条两维的向量），/v1/completions 交给 complete 应答（没设 complete 时正常回答），
-// 并记下收到的每个请求；/api/tags 报出 models 里的模型名。
+// （没设 embed 时每条输入回一条两维的向量），/v1/completions 交给 complete 应答、/v1/responses 交给 respond 应答
+// （没设时正常回答），并记下收到的每个请求；/api/tags 报出 models 里的模型名。
 type fakeChat struct {
 	srv      *httptest.Server
 	models   []string
 	act      func(w http.ResponseWriter, r *http.Request, req chatSeen)
 	embed    func(w http.ResponseWriter)
 	complete func(w http.ResponseWriter, stream bool)
+	respond  func(w http.ResponseWriter, stream bool)
 
-	mu          sync.Mutex
-	got         []chatSeen
-	embedGot    []embedSeen
-	completeGot []completeSeen
+	mu           sync.Mutex
+	got          []chatSeen
+	embedGot     []embedSeen
+	completeGot  []relaySeen
+	responsesGot []relaySeen
 }
 
 // completions 返回收到的文本补全请求。
-func (f *fakeChat) completions() []completeSeen {
+func (f *fakeChat) completions() []relaySeen {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return append([]completeSeen(nil), f.completeGot...)
+	return append([]relaySeen(nil), f.completeGot...)
 }
 
-// serveComplete 应答文本补全请求，并记下收到的请求。
-func (f *fakeChat) serveComplete(w http.ResponseWriter, r *http.Request) {
+// serveRelay 应答文本补全、Responses 请求（path 是其中一个），并记下收到的请求。
+func (f *fakeChat) serveRelay(w http.ResponseWriter, r *http.Request, path string) {
 	body, _ := io.ReadAll(r.Body)
 	var req struct {
 		Model  string `json:"model"`
@@ -82,14 +84,74 @@ func (f *fakeChat) serveComplete(w http.ResponseWriter, r *http.Request) {
 		replyError(w, http.StatusBadRequest, "请求体不是 JSON: "+err.Error())
 		return
 	}
+	seen := relaySeen{Model: req.Model, Stream: req.Stream, Body: string(body)}
+	act := f.complete
 	f.mu.Lock()
-	f.completeGot = append(f.completeGot, completeSeen{Model: req.Model, Stream: req.Stream, Body: string(body)})
+	if path == "/v1/completions" {
+		f.completeGot = append(f.completeGot, seen)
+	} else {
+		f.responsesGot = append(f.responsesGot, seen)
+		act = f.respond
+	}
 	f.mu.Unlock()
-	if f.complete != nil {
-		f.complete(w, req.Stream)
+	if act != nil {
+		act(w, req.Stream)
 		return
 	}
-	textReply(w, req.Stream)
+	if path == "/v1/completions" {
+		textReply(w, req.Stream)
+		return
+	}
+	responseReply(w, req.Stream)
+}
+
+// responses 返回收到的 Responses 请求。
+func (f *fakeChat) responses() []relaySeen {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]relaySeen(nil), f.responsesGot...)
+}
+
+// responseReply 按 Responses 的写法回答一段文字：非流式是一个 response 对象，流式是 responseLines 那几行。
+func responseReply(w http.ResponseWriter, stream bool) {
+	if !stream {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, responseObject("好的"))
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	for _, line := range responseLines("好的") {
+		fmt.Fprint(w, line)
+	}
+}
+
+// responseObject 是 Responses 格式的非流式应答：模型写出的文字是 text。
+func responseObject(text string) string {
+	return `{"id":"resp-1","object":"response","status":"completed","model":"m","output":[{"id":"msg-1","type":"message","role":"assistant",` +
+		`"content":[{"type":"output_text","text":` + quote(text) + `}]}],"error":null,"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`
+}
+
+// responseLines 是 Responses 格式的流式应答（OpenAI 的写法）：每个事件是 event: 一行、data: 一行、空一行，
+// 没有 [DONE]，以 response.completed 收尾。文字是 text。
+func responseLines(text string) []string {
+	half := len(text) / 2
+	for half < len(text) && !utf8.RuneStart(text[half]) {
+		half++
+	}
+	return []string{
+		"event: response.created\n",
+		`data: {"type":"response.created","sequence_number":0,"response":{"id":"resp-1","status":"in_progress","model":"m","output":[],"error":null}}` + "\n",
+		"\n",
+		"event: response.output_text.delta\n",
+		`data: {"type":"response.output_text.delta","sequence_number":1,"delta":` + quote(text[:half]) + `}` + "\n",
+		"\n",
+		"event: response.output_text.delta\n",
+		`data: {"type":"response.output_text.delta","sequence_number":2,"delta":` + quote(text[half:]) + `}` + "\n",
+		"\n",
+		"event: response.completed\n",
+		`data: {"type":"response.completed","sequence_number":3,"response":{"id":"resp-1","status":"completed","model":"m","error":null}}` + "\n",
+		"\n",
+	}
 }
 
 func newFakeChat(t *testing.T, act func(w http.ResponseWriter, r *http.Request, req chatSeen), models ...string) *fakeChat {
@@ -118,8 +180,8 @@ func (f *fakeChat) serve(w http.ResponseWriter, r *http.Request) {
 		f.serveEmbed(w, r)
 		return
 	}
-	if r.URL.Path == "/v1/completions" {
-		f.serveComplete(w, r)
+	if r.URL.Path == "/v1/completions" || r.URL.Path == "/v1/responses" {
+		f.serveRelay(w, r, r.URL.Path)
 		return
 	}
 	if r.URL.Path != "/v1/chat/completions" {

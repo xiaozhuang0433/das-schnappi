@@ -82,9 +82,10 @@ func New(opts Options) *Server {
 	// 第一次启动时创建第一个账号；登录之后改自己的密码
 	mux.HandleFunc("POST /api/auth/setup", s.handleSetup)
 	mux.HandleFunc("PUT /api/auth/password", s.handleChangePassword)
-	// 数据面：OpenAI 兼容的对话接口、向量接口和模型列表，挂在根路径的 /v1 下
+	// 数据面：OpenAI 兼容的对话、文本补全、Responses、向量接口和模型列表，挂在根路径的 /v1 下
 	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
 	mux.HandleFunc("POST "+completionsPath, s.handleCompletions)
+	mux.HandleFunc("POST "+responsesPath, s.handleResponses)
 	mux.HandleFunc("POST "+embeddingsPath, s.handleEmbeddings)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
 	// 一个模型的详情。模型名里可以带斜杠，所以写成通配到结尾；它比下面 /v1/ 的兜底具体，优先匹配

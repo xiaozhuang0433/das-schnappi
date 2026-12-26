@@ -3,6 +3,7 @@ package openai
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"reflect"
 	"strings"
 	"testing"
@@ -268,6 +269,24 @@ func TestDecodeRelayRequest(t *testing.T) {
 		t.Errorf("没写 stream 应是非流式，实际 %+v, %v", req, err)
 	}
 
+	// Responses：看 stream，要求有 input；input 是一段文字还是一串条目、instructions、tools 这些都不解释
+	for _, input := range []string{`"你好"`, `[]`, `[{"type":"message","role":"user","content":"你好"}]`,
+		`[{"type":"function_call_output","call_id":"call_a","output":"11 度"}]`} {
+		body := `{"model":"m","input":` + input + `,"instructions":"请简短回答","stream":true,"tools":[{"type":"function","name":"f"}],"reasoning":{"effort":"low"}}`
+		req, err := DecodeRelayRequest([]byte(body), llm.EndpointResponses)
+		if err != nil {
+			t.Fatalf("input 为 %s 时不应报错: %v", input, err)
+		}
+		if req.Endpoint != llm.EndpointResponses || req.Model != "m" || !req.Stream || string(req.Fields["instructions"]) != `"请简短回答"` ||
+			len(req.Fields["tools"]) == 0 || string(req.Fields["reasoning"]) != `{"effort":"low"}` {
+			t.Errorf("解析结果不符合预期: %+v", req)
+		}
+	}
+	req, err = DecodeRelayRequest([]byte(`{"model":"m","input":"你好"}`), llm.EndpointResponses)
+	if err != nil || req.Stream {
+		t.Errorf("没写 stream 应是非流式，实际 %+v, %v", req, err)
+	}
+
 	tests := []struct {
 		name     string
 		endpoint llm.Endpoint
@@ -289,6 +308,13 @@ func TestDecodeRelayRequest(t *testing.T) {
 		{"补全：缺 prompt", llm.EndpointCompletions, `{"model":"m"}`, "必须提供 prompt", "prompt"},
 		{"补全：prompt 是 null", llm.EndpointCompletions, `{"model":"m","prompt":null}`, "必须提供 prompt", "prompt"},
 		{"补全：stream 的类型不对", llm.EndpointCompletions, `{"model":"m","prompt":"你好","stream":"yes"}`, "参数 stream 的类型不对", "stream"},
+
+		{"Responses：不是 JSON", llm.EndpointResponses, `{model: m}`, "不是合法的 JSON", ""},
+		{"Responses：不是对象", llm.EndpointResponses, `["m"]`, "必须是一个 JSON 对象", ""},
+		{"Responses：缺 model", llm.EndpointResponses, `{"input":"你好"}`, "必须提供 model", "model"},
+		{"Responses：缺 input", llm.EndpointResponses, `{"model":"m","instructions":"x"}`, "必须提供 input", "input"},
+		{"Responses：input 是 null", llm.EndpointResponses, `{"model":"m","input":null}`, "必须提供 input", "input"},
+		{"Responses：stream 的类型不对", llm.EndpointResponses, `{"model":"m","input":"你好","stream":1}`, "参数 stream 的类型不对", "stream"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -355,6 +381,59 @@ func TestRewriteModel(t *testing.T) {
 		if got := RewriteModel(same, "alias"); string(got) != string(same) {
 			t.Errorf("%q 应原样返回，实际 %s", same, got)
 		}
+	}
+}
+
+func TestRewriteResponseModel(t *testing.T) {
+	// 非流式的应答：模型名在顶层，和对话的应答一样换
+	body := []byte(`{"id":"resp-1","object":"response","status":"completed","model":"upstream-model","output":[{"id":"msg-1","type":"message","content":[{"type":"output_text","text":"你好 <b> & c"}]}],"error":null,"usage":{"input_tokens":8,"output_tokens":0.5,"total_tokens":8}}`)
+	want := `{"id":"resp-1","object":"response","status":"completed","model":"alias","output":[{"id":"msg-1","type":"message","content":[{"type":"output_text","text":"你好 <b> & c"}]}],"error":null,"usage":{"input_tokens":8,"output_tokens":0.5,"total_tokens":8}}`
+	if got := string(RewriteResponseModel(body, "alias")); got != want {
+		t.Errorf("非流式:\n实际 %s\n期望 %s", got, want)
+	}
+
+	// 流里的事件：模型名在 response 对象里面。event: 这一行、换行都照旧，response 里别的成员原样
+	event := []byte("event: response.created\ndata: {\"type\": \"response.created\", \"sequence_number\": 0, \"response\": {\"id\": \"resp-1\", \"model\": \"upstream-model\", \"status\": \"in_progress\", \"error\": null}}\n")
+	want = "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp-1\",\"model\":\"alias\",\"status\":\"in_progress\",\"error\":null}}\n"
+	if got := string(RewriteResponseModel(event, "alias")); got != want {
+		t.Errorf("流里的事件:\n实际 %q\n期望 %q", got, want)
+	}
+
+	// 没有 response 对象的事件（一段一段的文字）、event: 这一行本身：原样返回，不去动它
+	for _, same := range [][]byte{
+		[]byte("event: response.output_text.delta\n"),
+		[]byte("data: {\"type\":\"response.output_text.delta\",\"delta\":\"model: x\"}\n"),
+		[]byte("\n"),
+		nil, []byte(`data: [DONE]`), []byte(`{"broken`), []byte(`"x"`),
+		// response 里的模型名本来就是这个名字
+		[]byte(`{"type":"response.created","response":{"id":"resp-1","model":"alias"}}`),
+	} {
+		if got := RewriteResponseModel(same, "alias"); string(got) != string(same) {
+			t.Errorf("%q 应原样返回，实际 %s", same, got)
+		}
+	}
+	// 顶层没有 model、response 里才有：只换 response 里的
+	got := string(RewriteResponseModel([]byte(`{"type":"response.completed","response":{"model":"upstream-model"}}`), "alias"))
+	if want := `{"type":"response.completed","response":{"model":"alias"}}`; got != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+}
+
+func TestWriteResponsesStreamError(t *testing.T) {
+	var b strings.Builder
+	if err := WriteResponsesStreamError(&b, llm.NewError(502, llm.TypeUpstream, "upstream_error", "上游的流里是一个错误事件: 模型加载失败")); err != nil {
+		t.Fatal(err)
+	}
+	want := "event: error\n" + `data: {"type":"error","code":"upstream_error","message":"上游的流里是一个错误事件: 模型加载失败","param":null}` + "\n\n"
+	if b.String() != want {
+		t.Errorf("不符合预期:\n实际 %q\n期望 %q", b.String(), want)
+	}
+
+	// 不是给调用方的错误：不把内部细节透出去
+	b.Reset()
+	_ = WriteResponsesStreamError(&b, errors.New("数据库密码是 123456"))
+	if strings.Contains(b.String(), "123456") || !strings.Contains(b.String(), `"code":"internal_error"`) {
+		t.Errorf("不符合预期: %q", b.String())
 	}
 }
 

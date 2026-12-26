@@ -42,6 +42,7 @@ const rows = computed(() => {
     { label: '监听地址', value: info.value.addr },
     { label: '对话接口', value: 'POST /v1/chat/completions' },
     { label: '文本补全接口', value: 'POST /v1/completions' },
+    { label: 'Responses 接口', value: 'POST /v1/responses' },
     { label: '向量接口', value: 'POST /v1/embeddings' },
     { label: '调用密钥', value: info.value.apiKeys > 0 ? `已配置 ${info.value.apiKeys} 个` : '未配置' },
     { label: '启动时间', value: formatTime(info.value.startedAt) },

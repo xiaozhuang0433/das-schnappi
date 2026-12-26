@@ -11,6 +11,8 @@ const (
 	EndpointEmbeddings Endpoint = "embeddings"
 	// EndpointCompletions 是文本补全接口（POST /v1/completions）。
 	EndpointCompletions Endpoint = "completions"
+	// EndpointResponses 是 Responses 接口（POST /v1/responses）。
+	EndpointResponses Endpoint = "responses"
 )
 
 // Name 是这个接口在说明文字里的叫法，如「向量」。
@@ -20,6 +22,8 @@ func (e Endpoint) Name() string {
 		return "向量"
 	case EndpointCompletions:
 		return "文本补全"
+	case EndpointResponses:
+		return "Responses"
 	}
 	return string(e)
 }

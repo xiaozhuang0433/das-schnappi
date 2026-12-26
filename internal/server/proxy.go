@@ -18,9 +18,10 @@ import (
 const (
 	chatCompletionsPath = "/v1/chat/completions"
 	completionsPath     = "/v1/completions"
+	responsesPath       = "/v1/responses"
 	embeddingsPath      = "/v1/embeddings"
 	modelsPath          = "/v1/models"
-	// maxBody 是对话和文本补全请求体的上限。消息里可以带图片这类内容块（base64 编码的），比纯文本大得多。
+	// maxBody 是对话、文本补全和 Responses 请求体的上限。消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多。
 	maxBody = 32 << 20
 	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本。
 	maxEmbeddingsBody = 16 << 20
@@ -42,18 +43,34 @@ const (
 func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	body, err := readBody(w, r, maxBody)
 	if err != nil {
-		s.writeForwardError(w, r, nil, err, false)
+		s.writeForwardError(w, r, chatFormat, nil, err, false)
 		return
 	}
 	req, err := openai.DecodeChatRequest(body)
 	if err != nil {
-		s.writeForwardError(w, r, nil, err, false)
+		s.writeForwardError(w, r, chatFormat, nil, err, false)
 		return
 	}
-	s.respond(w, r, req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
+	s.respond(w, r, chatFormat, req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
 		return s.gateway.Chat(r.Context(), req, requestID(r.Context()), emit)
 	})
 }
+
+// replyFormat 是一类应答在入口这一层的写法：应答里的模型名在什么地方、流中途出错时错误怎么写。
+// 对话、文本补全、向量是同一种写法，Responses 是另一种。
+type replyFormat struct {
+	// model 把一段应答里的模型名换成调用方请求的名字。target 是这段应答来自的目标在上游那边的模型名。
+	model func(body []byte, target, requested string) []byte
+	// streamError 在流已经开始之后写出一条错误。
+	streamError func(w io.Writer, err error) error
+}
+
+var (
+	// chatFormat 是 OpenAI 的对话、文本补全、向量的写法：模型名在顶层，流里的错误是一条数据（data: {"error": …}）。
+	chatFormat = replyFormat{model: rewriteModel, streamError: openai.WriteStreamError}
+	// responsesFormat 是 Responses 的写法：流式时模型名在 response 对象里，流里的错误是一个事件（event: error）。
+	responsesFormat = replyFormat{model: rewriteResponseModel, streamError: openai.WriteResponsesStreamError}
+)
 
 // readBody 读出请求体，上限是 limit 个字节。读不出来、或者超了上限时，返回的是可以直接交给调用方的错误。
 func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, error) {
@@ -73,11 +90,12 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, erro
 // 非流式时上游的应答体原样写给调用方。
 // 流式时上游每写出一段，就立即原样写给调用方。响应头推迟到写出第一段时才发：如果上游在开工之前就出了错（比如找不到模型），
 // 还能用正常的状态码返回错误。经路由转发时前面失败的目标会被换掉，所以去向也要等到这时才定得下来。
-// 结束标记（data: [DONE]）是上游写的，原样带回来；流中途出了错时不再有结束标记，改成写一条错误。
+// 收尾（对话、文本补全是结束标记 data: [DONE]，Responses 是一个事件）是上游写的，原样带回来；流中途出了错时不再有收尾，改成写一条错误。
 //
+// format 说明这类应答怎么改写模型名、出错时怎么在流里写错误。
 // model 是调用方请求的模型名：经路由转发时，应答里的模型名要换回它。
 // send 把请求发给网关；网关交来的每一段应答经 emit 交给这里，附带说明它来自哪个目标。
-func (s *Server) respond(w http.ResponseWriter, r *http.Request, model string, stream bool,
+func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFormat, model string, stream bool,
 	send func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error)) {
 	rc := http.NewResponseController(w)
 	started := false
@@ -101,18 +119,18 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, model string, s
 			return nil
 		}
 		start(c)
-		if _, err := w.Write(rewriteModel(chunk, c.Target.Model, model)); err != nil {
+		if _, err := w.Write(format.model(chunk, c.Target.Model, model)); err != nil {
 			return err
 		}
 		return rc.Flush()
 	})
 	if err != nil {
-		s.writeForwardError(w, r, call, err, started)
+		s.writeForwardError(w, r, format, call, err, started)
 		return
 	}
 	if !stream {
 		s.forwardHeaders(w, call, requestID(r.Context()))
-		writeJSONBody(w, http.StatusOK, rewriteModel(reply, call.Target.Model, model))
+		writeJSONBody(w, http.StatusOK, format.model(reply, call.Target.Model, model))
 	}
 }
 
@@ -124,6 +142,14 @@ func rewriteModel(reply []byte, target, requested string) []byte {
 		return reply
 	}
 	return openai.RewriteModel(reply, requested)
+}
+
+// rewriteResponseModel 和 rewriteModel 一样，只是模型名按 Responses 的写法找：在 response 对象里面。
+func rewriteResponseModel(reply []byte, target, requested string) []byte {
+	if target == requested {
+		return reply
+	}
+	return openai.RewriteResponseModel(reply, requested)
 }
 
 // forwardHeaders 写下说明请求去向的响应头：交给了哪个上游、在上游那边用的哪个模型、命中了哪些转换规则。
@@ -191,8 +217,8 @@ func handleV1NotFound(w http.ResponseWriter, r *http.Request) {
 
 // writeForwardError 把转发过程中的错误返回给调用方。数据面的接口共用。
 // call 是出错的（或者第一个出错的）那一次调用；在选去处这一步就出错时为 nil。
-// streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误。
-func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, call *gateway.Call, err error, streaming bool) {
+// streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误，按 format 的写法写。
+func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, format replyFormat, call *gateway.Call, err error, streaming bool) {
 	if r.Context().Err() != nil {
 		s.callerGone(w, err)
 		return
@@ -209,7 +235,7 @@ func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, call 
 	status := s.logForwardError(upstreamID, model, err)
 
 	if streaming {
-		_ = openai.WriteStreamError(w, err)
+		_ = format.streamError(w, err)
 		return
 	}
 	_, body := openai.ErrorBody(err)

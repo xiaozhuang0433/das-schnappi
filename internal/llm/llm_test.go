@@ -33,3 +33,19 @@ func TestClone(t *testing.T) {
 		t.Errorf("改副本动到了原来那份: %+v", req)
 	}
 }
+
+// Endpoint.Name 用在不支持这个接口的说明里；没有登记的接口原样写出。
+func TestEndpointName(t *testing.T) {
+	tests := map[Endpoint]string{
+		EndpointEmbeddings:  "向量",
+		EndpointCompletions: "文本补全",
+		EndpointResponses:   "Responses",
+		Endpoint("nope"):    "nope",
+		Endpoint(""):        "",
+	}
+	for endpoint, want := range tests {
+		if got := endpoint.Name(); got != want {
+			t.Errorf("%q 的叫法 = %q，期望 %q", endpoint, got, want)
+		}
+	}
+}

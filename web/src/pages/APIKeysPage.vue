@@ -126,7 +126,7 @@ onMounted(load);
       <div>
         <h1 class="text-lg font-semibold tracking-tight text-slate-900">调用密钥</h1>
         <p class="mt-1.5 text-[13px] leading-6 text-slate-500 max-w-[52em]">
-          调用对话、文本补全、向量接口时带上密钥，放在请求头里：<code class="font-mono text-slate-700">Authorization: Bearer &lt;密钥&gt;</code>。
+          调用对话、文本补全、Responses、向量接口时带上密钥，放在请求头里：<code class="font-mono text-slate-700">Authorization: Bearer &lt;密钥&gt;</code>。
           一个调用方一个密钥，名称写明给谁、做什么用，它会出现在访问日志里。创建和删除都立即生效，不用重启网关。
           它和登录账号是两套：登录管控制台，密钥管调用模型的接口，互相不能代替。
         </p>

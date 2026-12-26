@@ -20,20 +20,36 @@ func (s *Server) handleCompletions(w http.ResponseWriter, r *http.Request) {
 	s.relayRequest(w, r, llm.EndpointCompletions, maxBody)
 }
 
-// relayRequest 是原样转发的接口（向量、文本补全）共用的处理过程：读出请求体、解析、交给网关、把应答写给调用方。
+// handleResponses 是 POST /v1/responses：接收 OpenAI 格式的 Responses 请求，转发给上游。
+// 网关只看 model、stream 和 input 在不在：instructions、input 里的条目、tools、reasoning 这些原样交给上游，
+// 应答（非流式的 response 对象，或者流式的一个个事件）原样交回。input 不做结构转换：它的写法不是 messages，
+// 转换规则还不认识它（见文档）。
+func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
+	s.relayRequest(w, r, llm.EndpointResponses, maxBody)
+}
+
+// relayRequest 是原样转发的接口（向量、文本补全、Responses）共用的处理过程：读出请求体、解析、交给网关、把应答写给调用方。
 // limit 是请求体的上限。和对话接口一样，网关只看 model、stream（向量除外）和这个接口必有的一样在不在，其余的参数原样带给上游。
 func (s *Server) relayRequest(w http.ResponseWriter, r *http.Request, endpoint llm.Endpoint, limit int64) {
 	body, err := readBody(w, r, limit)
 	if err != nil {
-		s.writeForwardError(w, r, nil, err, false)
+		s.writeForwardError(w, r, formatFor(endpoint), nil, err, false)
 		return
 	}
 	req, err := openai.DecodeRelayRequest(body, endpoint)
 	if err != nil {
-		s.writeForwardError(w, r, nil, err, false)
+		s.writeForwardError(w, r, formatFor(endpoint), nil, err, false)
 		return
 	}
-	s.respond(w, r, req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
+	s.respond(w, r, formatFor(endpoint), req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
 		return s.gateway.Relay(r.Context(), req, requestID(r.Context()), emit)
 	})
+}
+
+// formatFor 是一个原样转发的接口的应答的写法：只有 Responses 是它自己的一种。
+func formatFor(endpoint llm.Endpoint) replyFormat {
+	if endpoint == llm.EndpointResponses {
+		return responsesFormat
+	}
+	return chatFormat
 }
