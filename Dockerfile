@@ -2,7 +2,10 @@
 # 三阶段构建：Node 构建前端 → Go 编译（把页面产物编进二进制）→ 打进精简的运行镜像
 #
 # 构建（在仓库根执行）：
-#   docker build -t das-schnappi .
+#   ./build.sh                      一键构建，服务器上只需要装 Docker：版本号自动取 git 的标签或提交号（不是 git 仓库时用构建时间），
+#                                   镜像打成 das-schnappi:latest 和 das-schnappi:<版本号>。拷贝过去后没有执行权限时用 sh build.sh，
+#                                   其余选项（--version、--build-arg 这些）见 ./build.sh --help
+#   docker build -t das-schnappi .  不用脚本时的手工写法；下面说的 --build-arg 都是加在这条命令上的
 #   （npm 默认 npmmirror 镜像、Go 模块默认 goproxy.cn；内网私有源可覆盖：
 #    docker build \
 #      --build-arg NPM_REGISTRY=http://nexus.example.com/repository/npm-public/ \

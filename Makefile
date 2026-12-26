@@ -4,7 +4,7 @@
 #   make web     构建前端：类型检查 + 打包到 web/dist
 #   make run     编译并启动服务端（默认监听 :11435）
 #   make check   格式检查 + go vet + 测试
-#   make image   构建 Docker 镜像（前端在里面重新构建）
+#   make image   构建 Docker 镜像（前端在里面重新构建），转给 build.sh，和 ./build.sh 的效果一样
 #   make clean   删除本地构建产物 bin/
 
 # 版本号写进二进制，显示在控制台概览页：有标签时是标签名，否则是提交号，都没有就是 dev
@@ -39,7 +39,7 @@ test:
 	go test ./...
 
 image:
-	docker build --build-arg VERSION=$(VERSION) -t $(IMAGE) .
+	sh build.sh --name $(IMAGE) --version $(VERSION)
 
 clean:
 	rm -rf bin

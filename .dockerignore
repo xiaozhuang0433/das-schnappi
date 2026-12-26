@@ -8,6 +8,7 @@
 docs/
 *.md
 Makefile
+build.sh
 config.yaml
 config.*.yaml
 

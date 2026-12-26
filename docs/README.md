@@ -54,14 +54,20 @@ Ollama 写法里只开了这几个：管理模型的接口（拉模型、删模�
 ### 用 Docker
 
 ```bash
-docker build -t das-schnappi .
+git clone https://github.com/xiaozhuang0433/das-schnappi.git
+cd das-schnappi
+./build.sh                    # 服务器上只需要 Docker；拷贝过去后没有执行权限时用 sh build.sh
 
 # 配置存在数据卷里的一个 SQLite 文件中。不挂数据卷的话，容器一删配置就没了
 docker run -d --name schnappi -p 11435:11435 --restart unless-stopped -v schnappi-data:/app/data das-schnappi
 ```
 
-构建时基础镜像默认从 DaoCloud 镜像站拉取，国内网络也能构建。想换成别的（比如 Docker Hub），用 `--build-arg` 覆盖，
-写法见[项目骨架与构建运行](项目骨架与构建运行.md)第 7 节。
+`./build.sh` 构建出 `das-schnappi:latest` 和 `das-schnappi:<版本号>`。版本号取 git 的标签或提交号，写进程序、显示在控制台的概览页；
+直接拷贝代码目录（不是 git 仓库）时用构建的时间，`./build.sh --version v1.0.0` 可以自己指定。
+手工构建的写法是 `docker build -t das-schnappi .`。
+
+构建时基础镜像默认从 DaoCloud 镜像站拉取，国内网络也能构建。想换成别的（比如 Docker Hub），加 `--build-arg` 覆盖
+（脚本不认识的参数原样转给 `docker build`），写法见[项目骨架与构建运行](项目骨架与构建运行.md)第 7 节。
 
 ### 从源码构建
 
