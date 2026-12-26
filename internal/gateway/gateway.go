@@ -462,10 +462,7 @@ func (s *Service) resolve(ctx context.Context, model string) (Target, error) {
 		return Target{}, llm.NewError(http.StatusBadGateway, llm.TypeUpstream, "upstream_unreachable",
 			"有多个上游，但一个都问不到模型列表，没法判断该把请求发给谁")
 	}
-	return Target{}, &llm.Error{
-		Status: http.StatusNotFound, Type: llm.TypeInvalidRequest, Param: "model", Code: "model_not_found",
-		Message: fmt.Sprintf("模型不存在: %s", model),
-	}
+	return Target{}, modelNotFound(model)
 }
 
 // Rules 返回全部内置规则的说明和当前状态（含命中次数）。

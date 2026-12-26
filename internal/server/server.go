@@ -86,6 +86,8 @@ func New(opts Options) *Server {
 	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
 	mux.HandleFunc("POST "+embeddingsPath, s.handleEmbeddings)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
+	// 一个模型的详情。模型名里可以带斜杠，所以写成通配到结尾；它比下面 /v1/ 的兜底具体，优先匹配
+	mux.HandleFunc("GET "+modelsPath+"/{model...}", s.handleModel)
 	// /v1/ 下没有登记的接口：回 OpenAI 格式的 404，不落到控制台页面
 	mux.HandleFunc("/v1/", handleV1NotFound)
 	mux.HandleFunc("GET "+upstreamsPath, s.handleUpstreamList)

@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sync"
 	"time"
 
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
 
@@ -126,4 +128,25 @@ func (s *Service) Models(ctx context.Context) []ModelEntry {
 		}
 	}
 	return out
+}
+
+// Model 返回网关对外提供的一个模型，供调用方按名字查详情。名单和取舍与 Models 一致：
+// 这个名字是一条路由时返回那条路由，否则是提供这个模型的上游（重名时是排在前的那个）。
+// 名单里没有这个名字时返回 *llm.Error（404，model_not_found），不去问上游：
+// 调用方查得到的，应当和 GET /v1/models 列出来的一样。
+func (s *Service) Model(ctx context.Context, name string) (ModelEntry, error) {
+	for _, e := range s.Models(ctx) {
+		if e.Model.ID == name {
+			return e, nil
+		}
+	}
+	return ModelEntry{}, modelNotFound(name)
+}
+
+// modelNotFound 是「没有这个模型」的错误：按模型名找上游找不到、查模型详情找不到时都用它。
+func modelNotFound(model string) *llm.Error {
+	return &llm.Error{
+		Status: http.StatusNotFound, Type: llm.TypeInvalidRequest, Param: "model", Code: "model_not_found",
+		Message: fmt.Sprintf("模型不存在: %s", model),
+	}
 }

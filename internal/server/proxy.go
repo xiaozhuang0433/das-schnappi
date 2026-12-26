@@ -147,17 +147,34 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 	entries := s.gateway.Models(r.Context())
 	models := make([]openai.Model, 0, len(entries))
 	for _, e := range entries {
-		if e.Route != "" {
-			models = append(models, openai.Model{ID: e.Model.ID, OwnedBy: gatewayOwner})
-			continue
-		}
-		created := int64(0)
-		if !e.Model.ModifiedAt.IsZero() {
-			created = e.Model.ModifiedAt.Unix()
-		}
-		models = append(models, openai.Model{ID: e.Model.ID, Created: created, OwnedBy: e.Upstream.ID})
+		models = append(models, modelObject(e))
 	}
 	writeJSON(w, http.StatusOK, openai.NewModelList(models))
+}
+
+// handleModel 是 GET /v1/models/{model}：一个模型的详情，和它在 GET /v1/models 的列表里是同一个对象。
+// 模型名里可以带冒号和斜杠（像 qwen2.5:7b、Qwen/Qwen3-8B），所以路径写成通配到结尾。
+// 答案取自网关自己的名单，不去问上游：名单里没有这个名字时回 404（model_not_found）。
+func (s *Server) handleModel(w http.ResponseWriter, r *http.Request) {
+	entry, err := s.gateway.Model(r.Context(), r.PathValue("model"))
+	if err != nil {
+		status, body := openai.ErrorBody(err)
+		writeJSON(w, status, body)
+		return
+	}
+	writeJSON(w, http.StatusOK, modelObject(entry))
+}
+
+// modelObject 是一个模型在 OpenAI 格式里的样子：路由的归属是网关自己，上游的模型的归属是那个上游、时间是模型的修改时间。
+func modelObject(e gateway.ModelEntry) openai.Model {
+	if e.Route != "" {
+		return openai.Model{ID: e.Model.ID, Object: "model", OwnedBy: gatewayOwner}
+	}
+	created := int64(0)
+	if !e.Model.ModifiedAt.IsZero() {
+		created = e.Model.ModifiedAt.Unix()
+	}
+	return openai.Model{ID: e.Model.ID, Object: "model", Created: created, OwnedBy: e.Upstream.ID}
 }
 
 // handleV1NotFound 统一回应 /v1/ 下没有登记的接口，用 OpenAI 的错误格式。

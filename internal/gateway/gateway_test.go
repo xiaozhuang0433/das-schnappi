@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
@@ -229,6 +230,70 @@ func TestModels(t *testing.T) {
 	empty, _ := newService(t)
 	if models := empty.Models(context.Background()); models == nil || len(models) != 0 {
 		t.Errorf("没有上游时应返回空列表，实际 %#v", models)
+	}
+}
+
+// 按名字查模型详情：名单和模型列表一致，重名的归配置里靠前的上游，没有的返回 404。
+func TestModel(t *testing.T) {
+	a := newTagsServer(t, "a-model", "shared", "Qwen/Qwen3-8B")
+	b := newTagsServer(t, "b-model", "shared")
+	s, _ := newService(t, a.upstream("a"), b.upstream("b"))
+	ctx := context.Background()
+
+	tests := []struct {
+		model string
+		want  string // 提供这个模型的上游
+	}{
+		{"a-model", "a"},
+		{"b-model", "b"},
+		{"shared", "a"},
+		// 名字里带斜杠的
+		{"Qwen/Qwen3-8B", "a"},
+	}
+	for _, tt := range tests {
+		entry, err := s.Model(ctx, tt.model)
+		if err != nil {
+			t.Fatalf("模型 %s: %v", tt.model, err)
+		}
+		if entry.Route != "" || entry.Model.ID != tt.model || entry.Upstream.ID != tt.want {
+			t.Errorf("模型 %s 应是上游 %s 提供的，实际 %+v", tt.model, tt.want, entry)
+		}
+	}
+
+	// 查详情和列表对得上：列表里的每一项都查得到，而且是同一项
+	for _, listed := range s.Models(ctx) {
+		got, err := s.Model(ctx, listed.Model.ID)
+		if err != nil || got != listed {
+			t.Errorf("列表里的 %s 查详情得到 %+v, %v，期望 %+v", listed.Model.ID, got, err, listed)
+		}
+	}
+
+	_, err := s.Model(ctx, "ghost")
+	wantError(t, err, http.StatusNotFound, "model_not_found")
+	var e *llm.Error
+	if errors.As(err, &e) && (e.Param != "model" || !strings.Contains(e.Message, "ghost")) {
+		t.Errorf("查不到模型时应指出是哪个参数、哪个模型，实际 %+v", e)
+	}
+
+	// 只有一个上游时，对话请求里随便写的模型名会交给上游，但详情里查不到：详情和列表一样，只认名单
+	single, _ := newService(t, a.upstream("only"))
+	if _, err := single.Model(ctx, "随便写个模型名"); err == nil {
+		t.Error("名单里没有的模型不应查到详情")
+	}
+}
+
+// 模型名是路由名时查到的是这条路由，哪怕有上游提供了同名的模型。
+func TestModel_RouteWinsOverSameNamedModel(t *testing.T) {
+	a := newFakeChat(t, nil, "a-model", "shared")
+	s := newRouted(t, nil, []upstream.Upstream{a.upstream("a")},
+		routing.Route{Name: "shared", Targets: []routing.Target{target("a", "a-model", 1)}})
+
+	entry, err := s.Model(context.Background(), "shared")
+	if err != nil {
+		t.Fatalf("Model() 报错: %v", err)
+	}
+	if entry.Route != "shared" || entry.Model.ID != "shared" || entry.Upstream.ID != "" {
+		t.Errorf("和路由重名的模型应查到路由，实际 %+v", entry)
 	}
 }
 
