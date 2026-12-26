@@ -13,12 +13,12 @@ import (
 	"time"
 )
 
-// ollamaProvider 通过 Ollama 的原生接口（/api/…）和 Ollama 通信。
-// 接口格式见 Ollama 官方文档的 api.md。
+// ollamaProvider 和 Ollama 通信。探测、列模型走它自己的接口（/api/version、/api/tags），
+// 数据面（对话、向量）走它的 OpenAI 兼容接口（/v1/…），见 ollama_openai.go。
 type ollamaProvider struct {
 	// client 用于探测、列模型这类很快的管理请求，带超时。
 	client *http.Client
-	// chatClient 用于对话和向量的请求：要等模型加载、生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
+	// chatClient 用于数据面（对话、向量）的请求：要等模型加载、生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
 	chatClient *http.Client
 }
 
@@ -77,7 +77,7 @@ func (p *ollamaProvider) ListModels(ctx context.Context, u Upstream) ([]Model, e
 
 // get 请求上游的一个接口，并把 JSON 响应解析进 v。
 func (p *ollamaProvider) get(ctx context.Context, u Upstream, path string, v any) error {
-	resp, err := p.send(p.client, ctx, u, http.MethodGet, path, nil)
+	resp, err := p.send(p.client, ctx, u, http.MethodGet, path, nil, "application/json")
 	if err != nil {
 		return err
 	}
@@ -91,14 +91,14 @@ func (p *ollamaProvider) get(ctx context.Context, u Upstream, path string, v any
 	return nil
 }
 
-// send 用 client 向上游发一个请求，返回状态码为 200 时的响应体（调用方负责关闭）。
-func (p *ollamaProvider) send(client *http.Client, ctx context.Context, u Upstream, method, path string, body []byte) (io.ReadCloser, error) {
+// send 用 client 向上游发一个请求，返回状态码为 200 时的响应体（调用方负责关闭）。accept 是告诉上游要什么样的应答。
+func (p *ollamaProvider) send(client *http.Client, ctx context.Context, u Upstream, method, path string, body []byte, accept string) (io.ReadCloser, error) {
 	url := strings.TrimRight(u.BaseURL, "/") + path
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, &Error{Kind: ErrUnreachable, Message: "地址不合法: " + err.Error(), Err: err}
 	}
-	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Accept", accept)
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
@@ -135,18 +135,31 @@ func badResponse(message string) error {
 	return &Error{Kind: ErrBadResponse, Message: message}
 }
 
-// readErrorMessage 取上游在出错响应体里给的说明：Ollama 的格式是 {"error": "…"}；
-// 不是这个格式时退回响应体开头的一小段。
+// readErrorMessage 取上游在出错响应体里给的说明。两种写法都认：
+// Ollama 自己的接口是 {"error": "…"}，OpenAI 格式是 {"error": {"message": "…"}}；都不是时退回响应体开头的一小段。
 func readErrorMessage(body io.Reader) string {
 	data, err := io.ReadAll(io.LimitReader(body, 4096))
 	if err != nil {
 		return ""
 	}
-	var payload struct {
+	return errorMessage(data)
+}
+
+// errorMessage 取一段应答体里的错误说明，写法见 readErrorMessage。
+func errorMessage(data []byte) string {
+	var plain struct {
 		Error string `json:"error"`
 	}
-	if json.Unmarshal(data, &payload) == nil && payload.Error != "" {
-		return payload.Error
+	if json.Unmarshal(data, &plain) == nil && plain.Error != "" {
+		return plain.Error
+	}
+	var openaiStyle struct {
+		Error struct {
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(data, &openaiStyle) == nil && openaiStyle.Error.Message != "" {
+		return openaiStyle.Error.Message
 	}
 	return strings.TrimSpace(string(data))
 }

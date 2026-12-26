@@ -14,7 +14,7 @@ import (
 
 // 上游类型。新增一种上游时在这里加常量，并在 providers 里登记它的适配器。
 const (
-	// TypeOllama 是 Ollama 的原生接口（/api/…）。
+	// TypeOllama 是 Ollama：探测、列模型走它自己的接口（/api/version、/api/tags），对话和向量走它的 OpenAI 兼容接口（/v1/…）。
 	TypeOllama = "ollama"
 )
 

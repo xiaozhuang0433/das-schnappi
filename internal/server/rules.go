@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
@@ -148,10 +149,15 @@ func (s *Server) handleRulesPreview(w http.ResponseWriter, r *http.Request) {
 	}
 	req, err := openai.DecodeChatRequest(body)
 	if err != nil {
-		// 这里是管理接口，错误按管理接口的格式回；说明本身（哪个参数有什么问题）原样带上
+		// 这里是管理接口，错误按管理接口的格式回；说明本身（哪个参数有什么问题）原样带上。
+		// 出问题的位置在数组里时（如第几条消息的哪个字段）一并写进说明：请求里有好几条消息，光说「消息必须有 role」不知道是哪一条
 		var e *llm.Error
 		if errors.As(err, &e) {
-			writeJSON(w, e.Status, errorBody{Message: e.Message})
+			message := e.Message
+			if strings.Contains(e.Param, "[") {
+				message = e.Param + ": " + message
+			}
+			writeJSON(w, e.Status, errorBody{Message: message})
 			return
 		}
 		writeJSON(w, http.StatusBadRequest, errorBody{Message: "请求体不是合法的对话请求"})

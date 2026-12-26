@@ -20,11 +20,11 @@ type Provider interface {
 // ChatProvider 是支持对话的上游适配器。对话是单独的接口：不是每类上游都有对话能力（比如只提供向量接口的）。
 // 向量同理，见 EmbedProvider。
 type ChatProvider interface {
-	// Chat 向上游发起一次对话，把结果以事件的形式交给 emit：
-	// 上游的完整响应是一个事件（Delta 是全部文本，Done 为 true）；流式响应则每个分片一个事件，最后一个事件 Done 为 true。
+	// Chat 向上游发起一次对话。非流式时把完整的应答体交给 emit 一次；流式时每读到一段就交给 emit，读到哪里交到哪里。
+	// 应答是上游的原样应答（入口协议的格式），入口那一层原样交回调用方，网关不解释它。
 	// emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
 	// 请求没有完成时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
-	Chat(ctx context.Context, u Upstream, req *llm.ChatRequest, emit func(llm.StreamEvent) error) error
+	Chat(ctx context.Context, u Upstream, req *llm.ChatRequest, emit func(chunk []byte) error) error
 }
 
 // ChatProviderFor 返回这类上游的对话适配器；这类上游不支持对话时 ok 为 false。
@@ -39,9 +39,9 @@ func ChatProviderFor(u Upstream) (ChatProvider, bool) {
 
 // EmbedProvider 是支持向量的上游适配器。向量和对话一样是单独的接口：不是每类上游都有这个能力。
 type EmbedProvider interface {
-	// Embed 把一组文本交给上游，返回每个文本的向量，顺序和输入一致。
+	// Embed 把向量请求发给上游，返回上游的原样应答体。
 	// 出错时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
-	Embed(ctx context.Context, u Upstream, req *llm.EmbedRequest) (llm.EmbedResponse, error)
+	Embed(ctx context.Context, u Upstream, req *llm.EmbedRequest) ([]byte, error)
 }
 
 // EmbedProviderFor 返回这类上游的向量适配器；这类上游不支持向量时 ok 为 false。

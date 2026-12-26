@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"bytes"
 	"encoding/json"
 	"reflect"
 	"strings"
@@ -9,136 +10,70 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 )
 
-func f(v float64) *float64 { return &v }
-func i(v int) *int         { return &v }
+// toolBody 是一份带工具的对话请求：工具定义、网关不认识的参数、历史里的工具调用和结果。
+const toolBody = `{
+	"model": "m",
+	"messages": [
+		{"role": "user", "content": [{"type": "text", "text": "巴黎的"}, {"type": "text", "text": "天气"}]},
+		{"role": "assistant", "content": null, "reasoning_content": "想一想", "tool_calls": [
+			{"id": "call_a", "type": "function", "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\"}"}}
+		]},
+		{"role": "tool", "tool_call_id": "call_a", "content": "晴"},
+		{"role": "user", "content": [{"type": "text", "text": "看看这张图"}, {"type": "image_url", "image_url": {"url": "data:image/png;base64,…"}}]}
+	],
+	"tools": [{"type": "function", "function": {"name": "get_weather"}}],
+	"tool_choice": "required",
+	"reasoning_effort": "low",
+	"some_future_param": {"x": [1, 2]},
+	"stream": true
+}`
 
 func TestDecodeChatRequest(t *testing.T) {
-	body := `{
-		"model": "qwen2.5:7b",
-		"messages": [
-			{"role": "system", "content": "你是助手"},
-			{"role": "user", "content": "你好"},
-			{"role": "user", "content": [{"type": "text", "text": "第一段"}, {"type": "text", "text": "第二段"}]},
-			{"role": "assistant", "content": null}
-		],
-		"temperature": 0, "top_p": 0.9, "max_completion_tokens": 512, "stop": ["。", "！"],
-		"seed": 42, "frequency_penalty": 0.5, "presence_penalty": null,
-		"response_format": {"type": "json_object"}, "stream": true,
-		"stream_options": {"include_usage": true}, "n": 1,
-		"store": true, "user": "u-1", "metadata": {"a": 1}
-	}`
-
-	req, err := DecodeChatRequest([]byte(body))
-
+	req, err := DecodeChatRequest([]byte(toolBody))
 	if err != nil {
 		t.Fatalf("DecodeChatRequest() 报错: %v", err)
 	}
-	want := &llm.ChatRequest{
-		Model: "qwen2.5:7b",
-		Messages: []llm.Message{
-			{Role: llm.RoleSystem, Content: "你是助手"},
-			{Role: llm.RoleUser, Content: "你好"},
-			{Role: llm.RoleUser, Content: "第一段第二段"},
-			{Role: llm.RoleAssistant, Content: ""},
-		},
-		Temperature: f(0), TopP: f(0.9), MaxTokens: i(512), Stop: []string{"。", "！"}, Seed: i(42),
-		FrequencyPenalty: f(0.5), JSONMode: true, Stream: true, IncludeUsage: true,
+
+	if req.Model != "m" || !req.Stream {
+		t.Errorf("model = %q，stream = %v", req.Model, req.Stream)
 	}
-	if *req.Temperature != 0 {
-		t.Error("temperature 设为 0 时必须保留，不能和「没有设置」混淆")
+	// 网关只看它要看的几样；工具定义、tool_choice、思考的档位、不认识的参数一概原样留着
+	for _, key := range []string{"stream", "tools", "tool_choice", "reasoning_effort", "some_future_param"} {
+		if _, ok := req.Fields[key]; !ok {
+			t.Errorf("字段 %s 应原样留在 Fields 里", key)
+		}
 	}
-	got, _ := json.Marshal(req)
-	exp, _ := json.Marshal(want)
-	// 中间格式没有 JSON 标签，不能直接比较序列化结果，所以逐项比
-	if req.Model != want.Model || !reflect.DeepEqual(req.Messages, want.Messages) || !eq(req.Temperature, want.Temperature) ||
-		!eq(req.TopP, want.TopP) || !eq(req.MaxTokens, want.MaxTokens) || strings.Join(req.Stop, "") != strings.Join(want.Stop, "") ||
-		!eq(req.Seed, want.Seed) || !eq(req.FrequencyPenalty, want.FrequencyPenalty) || req.PresencePenalty != nil ||
-		!req.JSONMode || !req.Stream || !req.IncludeUsage {
-		t.Errorf("解析结果不符合预期:\n实际 %s\n期望 %s", got, exp)
+	if string(req.Fields["tool_choice"]) != `"required"` || string(req.Fields["some_future_param"]) != `{"x": [1, 2]}` {
+		t.Errorf("Fields 里的值应原样保留: %s %s", req.Fields["tool_choice"], req.Fields["some_future_param"])
+	}
+
+	want := []llm.Message{
+		// 内容块里的文字拼成一段
+		{Role: llm.RoleUser, Content: "巴黎的天气"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "call_a", Name: "get_weather", Arguments: `{"city": "Paris"}`}}},
+		{Role: llm.RoleTool, Content: "晴", ToolCallID: "call_a", Name: "get_weather"},
+		// 带图片的消息：文字照取，标记成网关不解释的
+		{Role: llm.RoleUser, Content: "看看这张图", Opaque: true},
+	}
+	for i, w := range want {
+		got := req.Messages[i]
+		got.Raw = nil
+		if !reflect.DeepEqual(got, w) {
+			t.Errorf("第 %d 条消息 = %+v，期望 %+v", i+1, got, w)
+		}
+	}
+	// messages 已经一条一条解出来了，不再整个留在 Fields 里
+	if _, ok := req.Fields["messages"]; ok {
+		t.Error("Fields 里不应再有 messages")
+	}
+	// 每条消息的原样写法都在
+	if len(req.Messages) != 4 || !strings.Contains(compactJSON(t, req.Messages[1].Raw), `"reasoning_content":"想一想"`) ||
+		!strings.Contains(compactJSON(t, req.Messages[3].Raw), `"image_url"`) {
+		t.Errorf("消息的原样写法应留在 Raw 里: %+v", req.Messages)
 	}
 }
-
-// eq 比较两个可比较的指针指向的值；两个都是 nil 也算相等。
-func eq[T comparable](a, b *T) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return *a == *b
-}
-
-func TestDecodeChatRequest_Minimal(t *testing.T) {
-	req, err := DecodeChatRequest([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`))
-
-	if err != nil {
-		t.Fatalf("最小请求不应报错: %v", err)
-	}
-	// 没有设置的采样参数都保持 nil：交给上游用自己的默认值
-	if req.Model != "m" || len(req.Messages) != 1 || req.Temperature != nil || req.TopP != nil || req.MaxTokens != nil ||
-		req.Seed != nil || req.Stop != nil || req.FrequencyPenalty != nil || req.PresencePenalty != nil || req.JSONMode ||
-		req.Stream || req.IncludeUsage {
-		t.Errorf("没有设置的参数应保持零值，实际 %+v", req)
-	}
-}
-
-func TestDecodeChatRequest_AcceptsVariants(t *testing.T) {
-	tests := []struct {
-		name  string
-		body  string
-		check func(t *testing.T, req *llm.ChatRequest)
-	}{
-		{"旧的 max_tokens", `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":10}`,
-			func(t *testing.T, req *llm.ChatRequest) {
-				if req.MaxTokens == nil || *req.MaxTokens != 10 {
-					t.Errorf("MaxTokens = %v，期望 10", req.MaxTokens)
-				}
-			}},
-		{"max_tokens 为 0", `{"model":"m","messages":[{"role":"user","content":"hi"}],"max_tokens":0}`,
-			func(t *testing.T, req *llm.ChatRequest) {
-				if req.MaxTokens == nil || *req.MaxTokens != 0 {
-					t.Errorf("MaxTokens 设为 0 时必须保留，实际 %v", req.MaxTokens)
-				}
-			}},
-		{"stop 是单个字符串", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":"###"}`,
-			func(t *testing.T, req *llm.ChatRequest) {
-				if len(req.Stop) != 1 || req.Stop[0] != "###" {
-					t.Errorf("Stop = %v，期望 [###]", req.Stop)
-				}
-			}},
-		{"stop 是空值", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stop":""}`,
-			func(t *testing.T, req *llm.ChatRequest) {
-				if req.Stop != nil {
-					t.Errorf("空的 stop 应视为没有设置，实际 %v", req.Stop)
-				}
-			}},
-		{"developer 角色", `{"model":"m","messages":[{"role":"developer","content":"指令"}]}`,
-			func(t *testing.T, req *llm.ChatRequest) {
-				if req.Messages[0].Role != llm.RoleDeveloper {
-					t.Errorf("developer 角色应原样进入中间格式，由转换规则处理，实际 %q", req.Messages[0].Role)
-				}
-			}},
-		{"输出格式是 text", `{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"text"}}`,
-			func(t *testing.T, req *llm.ChatRequest) {
-				if req.JSONMode {
-					t.Error("text 格式不应开启 JSON 模式")
-				}
-			}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			req, err := DecodeChatRequest([]byte(tt.body))
-			if err != nil {
-				t.Fatalf("不应报错: %v", err)
-			}
-			tt.check(t, req)
-		})
-	}
-}
-
-// manyTools 是 129 个工具定义：比 OpenAI 规定的上限多一个。
-var manyTools = `[` + strings.TrimSuffix(strings.Repeat(`{"type":"function","function":{"name":"f"}},`, 129), ",") + `]`
 
 func TestDecodeChatRequest_Rejects(t *testing.T) {
-	const base = `"model":"m","messages":[{"role":"user","content":"hi"}]`
 	tests := []struct {
 		name  string
 		body  string
@@ -147,48 +82,19 @@ func TestDecodeChatRequest_Rejects(t *testing.T) {
 		code  string
 	}{
 		{"不是 JSON", `{model: m}`, "不是合法的 JSON", "", "invalid_json"},
-		{"不是对象", `["model"]`, "必须是一个 JSON 对象", "", "invalid_json"},
+		{"请求体是空的", ``, "不是合法的 JSON", "", "invalid_json"},
+		{"不是对象", `["m"]`, "必须是一个 JSON 对象", "", "invalid_json"},
+		{"是 null", `null`, "必须是一个 JSON 对象", "", "invalid_json"},
 		{"缺 model", `{"messages":[{"role":"user","content":"hi"}]}`, "必须提供 model", "model", ""},
 		{"model 是空的", `{"model":"","messages":[{"role":"user","content":"hi"}]}`, "必须提供 model", "model", ""},
+		{"model 的类型不对", `{"model":7,"messages":[{"role":"user","content":"hi"}]}`, "类型不对", "model", ""},
 		{"缺 messages", `{"model":"m"}`, "必须提供 messages", "messages", ""},
 		{"messages 是空的", `{"model":"m","messages":[]}`, "必须提供 messages", "messages", ""},
-		{"参数名拼错", `{` + base + `,"temperautre":0.5}`, "无法识别的参数: temperautre", "temperautre", ""},
-		{"参数类型不对", `{` + base + `,"temperature":"high"}`, "参数 temperature 的类型不对", "temperature", ""},
-		{"消息里有函数调用", `{"model":"m","messages":[{"role":"assistant","content":null,"function_call":{"name":"f","arguments":"{}"}}]}`, "暂不支持函数调用相关的消息", "messages[0]", "unsupported"},
-		// ---- 工具定义和 tool_choice ----
-		{"工具定义没带 type", `{` + base + `,"tools":[{"function":{"name":"f"}}]}`, "工具定义必须带 type", "tools[0].type", ""},
-		{"工具类型不是 function", `{` + base + `,"tools":[{"type":"web_search"}]}`, "暂不支持 function 之外的工具类型", "tools[0].type", "unsupported"},
-		{"工具名不合法", `{` + base + `,"tools":[{"type":"function","function":{"name":"查 天气"}}]}`, "工具名只能由字母", "tools[0].function.name", ""},
-		{"工具要求 strict", `{` + base + `,"tools":[{"type":"function","function":{"name":"f","strict":true}}]}`, "暂不支持 strict", "tools[0].function.strict", "unsupported"},
-		{"工具的 parameters 不是对象", `{` + base + `,"tools":[{"type":"function","function":{"name":"f","parameters":[]}}]}`, "parameters 必须是一个 JSON 对象", "tools[0].function.parameters", ""},
-		{"工具太多", `{` + base + `,"tools":` + manyTools + `}`, "工具最多 128 个", "tools", ""},
-		{"tools 不是数组", `{` + base + `,"tools":{"type":"function"}}`, "参数 tools 必须是工具定义组成的数组", "tools", ""},
-		{"tool_choice 是 required", `{` + base + `,"tool_choice":"required"}`, "暂不支持 tool_choice 为 required", "tool_choice", "unsupported"},
-		{"tool_choice 指定了函数", `{` + base + `,"tool_choice":{"type":"function","function":{"name":"f"}}}`, "暂不支持用 tool_choice 指定函数", "tool_choice", "unsupported"},
-		{"tool_choice 不认识", `{` + base + `,"tool_choice":"maybe"}`, "参数 tool_choice 必须是", "tool_choice", ""},
-		{"tool_choice 不是字符串也不是对象", `{` + base + `,"tool_choice":42}`, "参数 tool_choice 必须是", "tool_choice", ""},
-		{"tool_choice 指定函数但没写函数名", `{` + base + `,"tool_choice":{"type":"function"}}`, "参数 tool_choice 必须是", "tool_choice", ""},
-		// ---- 消息里的工具调用和工具结果 ----
-		{"不是 assistant 的消息带了 tool_calls", `{"model":"m","messages":[{"role":"user","content":"hi","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`, "只有 assistant 消息能带 tool_calls", "messages[0].tool_calls", ""},
-		{"工具调用没带 id", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "工具调用必须带 id", "messages[0].tool_calls[0].id", ""},
-		{"工具调用的类型不是 function", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"custom","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "暂不支持 function 之外的工具调用", "messages[0].tool_calls[0].type", "unsupported"},
-		{"工具调用的 arguments 不是字符串", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":{"a":1}}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "arguments 必须是字符串", "messages[0].tool_calls[0].function.arguments", ""},
-		{"工具调用的 arguments 不是 JSON 对象", `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"[1,2]"}}]},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "arguments 必须是一个 JSON 对象", "messages[0].tool_calls[0].function.arguments", ""},
-		{"工具结果没带 tool_call_id", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","content":"晴"}]}`, "工具结果必须带 tool_call_id", "messages[2].tool_call_id", ""},
-		{"工具结果没有对应的调用", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "role 为 tool 的消息必须紧跟在带 tool_calls 的 assistant 消息后面", "messages[1]", ""},
-		{"工具调用没有结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]}]}`, "还没有结果：get_weather", "messages", ""},
-		{"工具调用之后接的不是工具结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"user","content":"继续"}]}`, "还没有结果：get_weather", "messages[2]", ""},
-		{"两次调用只回了一条结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}},{"id":"call_2","type":"function","function":{"name":"get_time","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_1"},{"role":"user","content":"继续"}]}`, "还没有结果：get_time", "messages[3]", ""},
-		{"工具结果对不上调用", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_9"}]}`, "这条工具结果对应的调用不在前一条 assistant 消息的 tool_calls 里", "messages[2].tool_call_id", ""},
-		{"同一次调用回了两条结果", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_1"},{"role":"tool","content":"雨","tool_call_id":"call_1"}]}`, "同一次工具调用只能回一条结果", "messages[3].tool_call_id", ""},
-		{"同一条消息里工具调用的 id 重复", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{}"}},{"id":"call_1","type":"function","function":{"name":"get_time","arguments":"{}"}}]},{"role":"tool","content":"晴","tool_call_id":"call_1"},{"role":"tool","content":"12 点","tool_call_id":"call_1"}]}`, "同一条 assistant 消息里，工具调用的 id 不能重复", "messages[1].tool_calls[1].id", ""},
-		{"图片内容", `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, "暂不支持 image_url", "messages[0].content", "unsupported"},
-		{"角色不认识", `{"model":"m","messages":[{"role":"robot","content":"hi"}]}`, `当前是 "robot"`, "messages[0].role", ""},
-		{"内容格式不对", `{"model":"m","messages":[{"role":"user","content":42}]}`, "内容必须是字符串", "messages[0].content", ""},
-		{"要多个候选", `{` + base + `,"n":3}`, "n 只能是 1", "n", "unsupported"},
-		{"要结构化输出", `{` + base + `,"response_format":{"type":"json_schema","json_schema":{"schema":{}}}}`, "暂不支持 json_schema", "response_format", "unsupported"},
-		{"两个长度上限同时设置", `{` + base + `,"max_tokens":10,"max_completion_tokens":20}`, "不能同时设置", "max_tokens", ""}, // 字段按名字排序处理，后处理到的 max_tokens 报错
-		{"长度是负数", `{` + base + `,"max_tokens":-1}`, "不能是负数", "max_tokens", ""},
+		{"messages 不是数组", `{"model":"m","messages":{"role":"user"}}`, "消息组成的数组", "messages", ""},
+		{"消息不是对象", `{"model":"m","messages":["hi"]}`, "消息必须是 JSON 对象", "messages[0]", ""},
+		{"消息没有 role", `{"model":"m","messages":[{"role":"user","content":"hi"},{"content":"hi"}]}`, "消息必须有 role", "messages[1].role", ""},
+		{"content 是数字", `{"model":"m","messages":[{"role":"user","content":42}]}`, "content 必须是字符串", "messages[0].content", ""},
+		{"stream 的类型不对", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"yes"}`, "参数 stream 的类型不对", "stream", ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -208,107 +114,215 @@ func TestDecodeChatRequest_Rejects(t *testing.T) {
 	}
 }
 
-func errorsAs(err error, target **llm.Error) bool {
-	e, ok := err.(*llm.Error)
-	if ok {
-		*target = e
+// 网关不拦截工具历史：调用和结果对不上，交给上游去判断。
+func TestDecodeChatRequest_DoesNotJudgeToolHistory(t *testing.T) {
+	req, err := DecodeChatRequest([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"tool","content":"没有对应的调用","tool_call_id":"call_9"}]}`))
+	if err != nil {
+		t.Fatalf("工具历史对不上时也应交给上游判断，实际报错: %v", err)
 	}
-	return ok
+	if req.Messages[1].ToolCallID != "call_9" || req.Messages[1].Name != "" {
+		t.Errorf("工具结果 = %+v", req.Messages[1])
+	}
 }
 
-func TestEncoder_Completion(t *testing.T) {
-	e := &Encoder{ID: "chatcmpl-abc", Model: "m", Created: 1700000000, Fingerprint: "fp_ollama"}
-
-	got, err := json.Marshal(e.Completion(&llm.ChatResponse{
-		Content: "你好", FinishReason: llm.FinishStop, Usage: llm.Usage{PromptTokens: 5, CompletionTokens: 2, TotalTokens: 7},
-	}))
+// 规则没动过：messages 原样交出去，一个字节都不差；顶层只换了 model。
+func TestEncodeChatRequest_Untouched(t *testing.T) {
+	req, err := DecodeChatRequest([]byte(toolBody))
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := `{"id":"chatcmpl-abc","object":"chat.completion","created":1700000000,"model":"m","system_fingerprint":"fp_ollama",` +
-		`"choices":[{"index":0,"message":{"role":"assistant","content":"你好","refusal":null},"logprobs":null,"finish_reason":"stop"}],` +
-		`"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}`
-	if string(got) != want {
+
+	got := EncodeChatRequest(req, "upstream-model")
+	var out map[string]json.RawMessage
+	if err := json.Unmarshal(got, &out); err != nil {
+		t.Fatalf("编码结果不是 JSON: %v", err)
+	}
+	if string(out["model"]) != `"upstream-model"` {
+		t.Errorf("model = %s，期望 upstream-model", out["model"])
+	}
+	// 网关不解释的字段，值的写法和调用方给的一样
+	for _, key := range []string{"stream", "tools", "tool_choice", "reasoning_effort", "some_future_param"} {
+		if string(out[key]) != string(req.Fields[key]) {
+			t.Errorf("字段 %s = %s，期望 %s", key, out[key], req.Fields[key])
+		}
+	}
+	var messages []json.RawMessage
+	if err := json.Unmarshal(out["messages"], &messages); err != nil || len(messages) != 4 {
+		t.Fatalf("messages = %s（%v）", out["messages"], err)
+	}
+	for i := range messages {
+		// 消息里原有的缩进、换行、字段的先后、网关不认识的字段，都原样
+		if string(messages[i]) != string(req.Messages[i].Raw) {
+			t.Errorf("第 %d 条消息应原样交出去:\n实际 %s\n期望 %s", i+1, messages[i], req.Messages[i].Raw)
+		}
+	}
+}
+
+// 「原样」是一个字节都不改：编码器会改写的那些写法（<、>、& 的转义，值里的空白，很大的数）都要照抄。
+func TestEncodeChatRequest_Verbatim(t *testing.T) {
+	// n 超出了 float64 能精确表示的范围：解析成数再写回去就变了
+	body := `{"model": "m", "messages": [{"role": "user", "content": "a < b && c > d", "weight": [1, 2], "n": 12345678901234567890}], "some_future_param": {"x": [1, 2], "y": "<>&\u2028"}, "stream": false}`
+	req, err := DecodeChatRequest([]byte(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := string(EncodeChatRequest(req, "upstream"))
+
+	want := `{"messages":[{"role": "user", "content": "a < b && c > d", "weight": [1, 2], "n": 12345678901234567890}],"model":"upstream","some_future_param":{"x": [1, 2], "y": "<>&\u2028"},"stream":false}`
+	if got != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+}
+
+// 不是从请求里解出来的请求（没有原样可依）：流式与否以中间格式为准。
+func TestEncodeChatRequest_StreamFlag(t *testing.T) {
+	req := &llm.ChatRequest{Model: "m", Stream: true, Fields: map[string]json.RawMessage{"stream": []byte(`false`)}}
+
+	if got, want := string(EncodeChatRequest(req, "m")), `{"messages":[],"model":"m","stream":true}`; got != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+}
+
+// 规则动了消息：只改被改的那个字段，这条消息里别的字段照旧。
+func TestEncodeChatRequest_AfterRules(t *testing.T) {
+	req, err := DecodeChatRequest([]byte(`{"model":"m","messages":[
+		{"role":"developer","content":"指令","name":"dev-1","weight": [1, 2]},
+		{"role":"system","content":"原有指令"},
+		{"role":"user","content":"一"},
+		{"role":"user","content":[{"type":"text","text":"二"}]},
+		{"role":"user","content":"三"},
+		{"role":"system"}
+	]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 原来没有 content 的那条：有了内容要把字段补上
+	last := req.Messages[5]
+	last.Content = "<补上的>"
+	// developer-to-system：只改角色
+	req.Messages[0].Role = llm.RoleSystem
+	// system-first：两条 system 合并成一条，内容并进排在最前的那条（就是刚改过角色的那条）
+	req.Messages[0].Content = "指令\n\n原有指令"
+	req.Messages = append(req.Messages[:1], req.Messages[2:]...)
+	// merge-same-role：三条 user 合并成一条
+	req.Messages[1].Content = "一\n\n二\n\n三"
+	req.Messages = append(req.Messages[:2], last)
+
+	got := string(EncodeChatRequest(req, "m"))
+
+	// 字段的先后、没被改的字段都是原样
+	// 成员之间的空白不留（只有值里面的原样）
+	want := `{"messages":[{"role":"system","content":"指令\n\n原有指令","name":"dev-1","weight":[1, 2]},{"role":"user","content":"一\n\n二\n\n三"},{"role":"system","content":"<补上的>"}],"model":"m"}`
+	if got != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+}
+
+// 不是从请求里解出来的消息（没有原样可依）：按字段拼。
+func TestEncodeChatRequest_BuiltMessage(t *testing.T) {
+	req := &llm.ChatRequest{Model: "m", Messages: []llm.Message{
+		{Role: llm.RoleUser, Content: "你好"},
+		{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{ID: "call_1", Name: "get_weather", Arguments: "{}"}}},
+		{Role: llm.RoleTool, Content: "晴", ToolCallID: "call_1"},
+	}}
+
+	got := string(EncodeChatRequest(req, "m"))
+	want := `{"messages":[{"content":"你好","role":"user"},{"role":"assistant","tool_calls":[{"function":{"arguments":"{}","name":"get_weather"},"id":"call_1","type":"function"}]},{"content":"晴","role":"tool","tool_call_id":"call_1"}],"model":"m"}`
+	if got != want {
 		t.Errorf("编码结果不符合预期:\n实际 %s\n期望 %s", got, want)
 	}
 }
 
-func TestEncoder_Event(t *testing.T) {
+func TestDecodeEmbedRequest(t *testing.T) {
+	for _, input := range []string{`"你好"`, `["你好","再见"]`, `[1212,318]`, `[[1212],[318]]`} {
+		req, err := DecodeEmbedRequest([]byte(`{"model":"embed:1b","input":` + input + `,"encoding_format":"base64","dimensions":256}`))
+		if err != nil {
+			t.Fatalf("input 为 %s 时不应报错: %v", input, err)
+		}
+		if req.Model != "embed:1b" || string(req.Fields["dimensions"]) != "256" || string(req.Fields["encoding_format"]) != `"base64"` {
+			t.Errorf("解析结果不符合预期: %+v", req)
+		}
+	}
 	tests := []struct {
-		name         string
-		includeUsage bool
-		events       []llm.StreamEvent
-		want         []string // 每个 SSE 数据行的 data 内容
+		name  string
+		body  string
+		want  string
+		param string
 	}{
-		{
-			name: "普通的一次流",
-			events: []llm.StreamEvent{
-				{Delta: "你"},
-				{Delta: "好"},
-				{Done: true, FinishReason: llm.FinishStop, Usage: llm.Usage{PromptTokens: 3, CompletionTokens: 2, TotalTokens: 5}},
-			},
-			want: []string{
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"content":"你","refusal":null},"logprobs":null,"finish_reason":null}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"content":"好","refusal":null},"logprobs":null,"finish_reason":null}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"content":"","refusal":null},"logprobs":null,"finish_reason":"stop"}]}`,
-			},
-		},
-		{
-			name:         "要求附带用量",
-			includeUsage: true,
-			events: []llm.StreamEvent{
-				{Delta: "好"},
-				{Done: true, FinishReason: llm.FinishLength, Usage: llm.Usage{PromptTokens: 3, CompletionTokens: 9, TotalTokens: 12}},
-			},
-			want: []string{
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"content":"好","refusal":null},"logprobs":null,"finish_reason":null}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"content":"","refusal":null},"logprobs":null,"finish_reason":"length"}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[],"usage":{"prompt_tokens":3,"completion_tokens":9,"total_tokens":12}}`,
-			},
-		},
-		{
-			name: "上游一个字都没说就结束了",
-			events: []llm.StreamEvent{
-				{Done: true, FinishReason: llm.FinishStop},
-			},
-			want: []string{
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}]}`,
-				`{"id":"id","object":"chat.completion.chunk","created":7,"model":"m","system_fingerprint":"fp_ollama","choices":[{"index":0,"delta":{"content":"","refusal":null},"logprobs":null,"finish_reason":"stop"}]}`,
-			},
-		},
+		{"不是 JSON", `{model: m}`, "不是合法的 JSON", ""},
+		{"不是对象", `["m"]`, "必须是一个 JSON 对象", ""},
+		{"缺 model", `{"input":"你好"}`, "必须提供 model", "model"},
+		{"缺 input", `{"model":"embed:1b"}`, "必须提供 input", "input"},
+		{"input 是 null", `{"model":"embed:1b","input":null}`, "必须提供 input", "input"},
+		{"input 是空数组", `{"model":"embed:1b","input":[]}`, "input 不能是空数组", "input"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e := &Encoder{ID: "id", Model: "m", Created: 7, Fingerprint: "fp_ollama", IncludeUsage: tt.includeUsage}
-			var b strings.Builder
-
-			for _, ev := range tt.events {
-				if err := e.Event(&b, ev); err != nil {
-					t.Fatal(err)
-				}
+			req, err := DecodeEmbedRequest([]byte(tt.body))
+			if err == nil {
+				t.Fatalf("期望报错，实际解析出了 %+v", req)
 			}
-			if err := e.Done(&b); err != nil {
-				t.Fatal(err)
-			}
-
-			lines := strings.Split(strings.TrimSuffix(b.String(), "\n"), "\n")
-			var got []string
-			for _, line := range lines {
-				if line == "" {
-					continue
-				}
-				if !strings.HasPrefix(line, "data: ") {
-					t.Fatalf("每一行都应该是 SSE 的数据行，实际 %q", line)
-				}
-				got = append(got, strings.TrimPrefix(line, "data: "))
-			}
-			want := append(append([]string{}, tt.want...), "[DONE]")
-			if strings.Join(got, "\n") != strings.Join(want, "\n") {
-				t.Errorf("流的内容不符合预期:\n实际:\n%s\n期望:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+			var e *llm.Error
+			if !errorsAs(err, &e) || e.Status != 400 || !strings.Contains(e.Message, tt.want) || e.Param != tt.param {
+				t.Errorf("错误不符合预期: %v", err)
 			}
 		})
+	}
+}
+
+func TestEncodeEmbedRequest(t *testing.T) {
+	req, err := DecodeEmbedRequest([]byte(`{"model":"vec","input":["你好"],"dimensions":256,"some_future_param":true}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got := string(EncodeEmbedRequest(req, "embed:1b"))
+	// 只换 model，其余的原样带上
+	want := `{"dimensions":256,"input":["你好"],"model":"embed:1b","some_future_param":true}`
+	if got != want {
+		t.Errorf("编码结果不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+}
+
+func TestRewriteModel(t *testing.T) {
+	// 应答里嵌着的数值、数组原样保留，只动 model
+	body := []byte(`{"id":"chatcmpl-1","object":"chat.completion","model":"upstream-model","choices":[{"index":0,"message":{"role":"assistant","content":"你好 <b> & c"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":0.5,"total_tokens":8}}`)
+
+	// 只有 model 换了：字段的先后、空白都是原来的样子
+	got := RewriteModel(body, "alias")
+	want := `{"id":"chatcmpl-1","object":"chat.completion","model":"alias","choices":[{"index":0,"message":{"role":"assistant","content":"你好 <b> & c"},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":0.5,"total_tokens":8}}`
+	if string(got) != want {
+		t.Errorf("不符合预期:\n实际 %s\n期望 %s", got, want)
+	}
+
+	// 流里的一行：data: 这个前缀和换行照旧
+	line := []byte("data: {\"id\": \"chatcmpl-1\",  \"model\":  \"upstream-model\" , \"choices\": []}\n")
+	if got, want := string(RewriteModel(line, "alias")), "data: {\"id\":\"chatcmpl-1\",\"model\":\"alias\",\"choices\":[]}\n"; got != want {
+		t.Errorf("不符合预期:\n实际 %q\n期望 %q", got, want)
+	}
+
+	// 本来就是这个名字：一个字节都不动
+	if got := RewriteModel(body, "upstream-model"); string(got) != string(body) {
+		t.Errorf("模型名一样时不应改动，实际 %s", got)
+	}
+	// 没有 model 这个字段、不是 JSON 对象、JSON 没写完：都原样返回
+	for _, same := range [][]byte{nil, []byte(`[DONE]`), []byte(`{"broken`), []byte(`"x"`),
+		[]byte(`data: {"id":"chatcmpl-1","choices":[]}` + "\n"), []byte(`data: {"error":{"message":"x < y"}}` + "\n")} {
+		if got := RewriteModel(same, "alias"); string(got) != string(same) {
+			t.Errorf("%q 应原样返回，实际 %s", same, got)
+		}
+	}
+}
+
+func TestWriteStreamError(t *testing.T) {
+	var b strings.Builder
+	if err := WriteStreamError(&b, llm.NewError(502, llm.TypeUpstream, "upstream_bad_response", "断了")); err != nil {
+		t.Fatal(err)
+	}
+	want := `data: {"error":{"message":"断了","type":"upstream_error","param":null,"code":"upstream_bad_response"}}` + "\n\n"
+	if b.String() != want {
+		t.Errorf("不符合预期:\n实际 %q\n期望 %q", b.String(), want)
 	}
 }
 
@@ -321,9 +335,9 @@ func TestErrorBody(t *testing.T) {
 	}
 
 	// 参数名不为空时带上
-	_, body = ErrorBody(llm.BadParameter("temperature", "类型不对"))
+	_, body = ErrorBody(llm.BadParameter("model", "必须提供 model"))
 	got, _ = json.Marshal(body)
-	if !strings.Contains(string(got), `"param":"temperature"`) {
+	if !strings.Contains(string(got), `"param":"model"`) {
 		t.Errorf("应带上出问题的参数名: %s", got)
 	}
 
@@ -333,6 +347,34 @@ func TestErrorBody(t *testing.T) {
 	if status != 500 || strings.Contains(string(got), "123456") {
 		t.Errorf("内部错误不应透出细节: status=%d %s", status, got)
 	}
+}
+
+func TestNewModelList(t *testing.T) {
+	got, _ := json.Marshal(NewModelList([]Model{{ID: "a", OwnedBy: "u"}}))
+	if want := `{"object":"list","data":[{"id":"a","object":"model","created":0,"owned_by":"u"}]}`; string(got) != want {
+		t.Errorf("不符合预期: %s", got)
+	}
+	if got, _ := json.Marshal(NewModelList(nil)); string(got) != `{"object":"list","data":[]}` {
+		t.Errorf("没有模型时 data 应是空数组: %s", got)
+	}
+}
+
+// compactJSON 只去掉 JSON 里无关紧要的空白，字段的先后不动，用来比较两段写法是不是同一个值。
+func compactJSON(t *testing.T, raw []byte) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := json.Compact(&out, raw); err != nil {
+		t.Fatalf("不是合法 JSON: %v（%s）", err, raw)
+	}
+	return out.String()
+}
+
+func errorsAs(err error, target **llm.Error) bool {
+	e, ok := err.(*llm.Error)
+	if ok {
+		*target = e
+	}
+	return ok
 }
 
 type stringError string

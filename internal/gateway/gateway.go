@@ -172,7 +172,8 @@ func (s *Service) prepare(target Target, route string, req *llm.ChatRequest, tra
 	return call, nil
 }
 
-// Chat 把一次对话请求发给上游，结果以事件的形式交给 emit；emit 的第一个参数说明这一段输出来自哪个目标。
+// Chat 把一次对话请求发给上游，应答原样交给 emit：非流式时是完整的应答体，交一次；流式时每读到一行交一次。
+// emit 的第一个参数说明这一段输出来自哪个目标。
 //
 // 模型名命中路由时，这次请求有好几个可能的去处。先试排在第一位的；它在开工之前就失败了——连不上、返回了错误、
 // 应答的格式不对——就换下一个，每个目标最多试一次。已经给调用方写出过内容之后不再换：流到一半的响应没法从头再来。
@@ -182,11 +183,8 @@ func (s *Service) prepare(target Target, route string, req *llm.ChatRequest, tra
 // 和调用方断开都不换目标。emit 自己返回的错误（调用方断开了）原样返回。
 // req 不会被修改：每个目标拿到的是按它那边的模型转换过的副本。
 //
-// 调用方不许一次调用多个工具（req.ParallelToolCalls 为 false）时，一次应答里只把第一个工具调用交给它：
-// 模型多出来的调用丢掉，上游那边的请求不受影响。
-//
 // 返回的 Call 是应答的那一次；全部失败时是第一个真正发出去过的尝试，选不出去处时为 nil。
-func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, emit func(*Call, llm.StreamEvent) error) (*Call, error) {
+func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, emit func(*Call, []byte) error) (*Call, error) {
 	p, err := s.plan(ctx, req.Model, s.draw)
 	if err != nil {
 		return nil, err
@@ -195,8 +193,6 @@ func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, 
 		sent     *Call           // 第一个真正发出去过的尝试：全部失败时按它来说明
 		failures []targetFailure // 失败过的尝试，按先后
 		counted  bool            // 这次请求的规则命中记过没有
-		// singleToolCall 表示调用方不许一次应答里有多个工具调用
-		singleToolCall = req.ParallelToolCalls != nil && !*req.ParallelToolCalls
 	)
 	for i, target := range p.targets {
 		// 每个目标各拿一份副本：结构转换会就地修改请求，而各个目标那边的模型可能属于不同的家族
@@ -207,28 +203,10 @@ func (s *Service) Chat(ctx context.Context, req *llm.ChatRequest, trace string, 
 			counted = true
 			var emitted bool
 			var fromUpstream bool
-			var kept int    // 不许并行调用工具时，已经交给调用方的工具调用个数
-			var dropped int // 因此丢掉的工具调用个数
-			fromUpstream, err = call.chat(ctx, attempt, func(ev llm.StreamEvent) error {
+			fromUpstream, err = call.chat(ctx, attempt, func(chunk []byte) error {
 				emitted = true
-				if singleToolCall {
-					// 调用方说了不许一次调用多个工具：只把第一个交给它。模型多出来的调用丢掉，留到下一轮再说
-					switch {
-					case kept >= 1:
-						dropped += len(ev.ToolCalls)
-						ev.ToolCalls = nil
-					case len(ev.ToolCalls) > 1:
-						dropped += len(ev.ToolCalls) - 1
-						ev.ToolCalls = ev.ToolCalls[:1]
-					}
-					kept += len(ev.ToolCalls)
-				}
-				return emit(call, ev)
+				return emit(call, chunk)
 			})
-			if dropped > 0 {
-				s.logger.Debug("调用方不许并行调用工具，只保留了第一个", "requestId", trace,
-					"upstream", target.Upstream.ID, "model", target.Model, "dropped", dropped)
-			}
 			if err == nil {
 				return call, nil
 			}
@@ -350,19 +328,19 @@ func (s *Service) Records() []transform.Record {
 	return s.records.List()
 }
 
-// Chat 把已经准备好的请求发给上游，结果以事件的形式交给 emit。
+// Chat 把已经准备好的请求发给上游，应答原样交给 emit：非流式时是完整的应答体，交一次；流式时每读到一行交一次。
 // 返回的错已经整理成可以交给调用方的错误；emit 自己返回的错误（调用方断开了）原样返回。
-func (c *Call) Chat(ctx context.Context, req *llm.ChatRequest, emit func(llm.StreamEvent) error) error {
+func (c *Call) Chat(ctx context.Context, req *llm.ChatRequest, emit func(chunk []byte) error) error {
 	_, err := c.chat(ctx, req, emit)
 	return err
 }
 
 // chat 和 Chat 一样，另外说明出错的来源：upstreamFailure 为 true 表示是这个目标的上游出了问题——连不上、
 // 返回了错误、应答的格式不对——换一个目标可能就成了；为 false 表示是请求本身的问题或者调用方断开了。
-func (c *Call) chat(ctx context.Context, req *llm.ChatRequest, emit func(llm.StreamEvent) error) (upstreamFailure bool, err error) {
-	err = c.provider.Chat(ctx, c.Target.Upstream, req, func(ev llm.StreamEvent) error {
+func (c *Call) chat(ctx context.Context, req *llm.ChatRequest, emit func(chunk []byte) error) (upstreamFailure bool, err error) {
+	err = c.provider.Chat(ctx, c.Target.Upstream, req, func(chunk []byte) error {
 		// 给 emit 的错误打上标记：它说明的是调用方的情况，不是上游的问题，不能和上游的错误混在一起处理
-		if err := emit(ev); err != nil {
+		if err := emit(chunk); err != nil {
 			return &emitError{err: err}
 		}
 		return nil
@@ -426,10 +404,10 @@ func translateUpstream(err error, target Target) error {
 	// 上游收到了请求，但返回了错误
 	detail := ue.UpstreamMessage
 	if ue.Status == 0 {
-		// 没有状态码：上游答应了请求（流式应答已经开始了），却在应答里报了错
+		// 没有状态码：上游答应了请求，却在应答里报了错
 		return &llm.Error{
 			Status: http.StatusBadGateway, Type: llm.TypeUpstream, Code: "upstream_error",
-			Message: fmt.Sprintf("上游 %s 在应答中途返回了错误: %s", name, detail),
+			Message: fmt.Sprintf("上游 %s 在应答里返回了错误: %s", name, detail),
 		}
 	}
 	switch ue.Status {

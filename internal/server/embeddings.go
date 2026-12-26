@@ -23,7 +23,7 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	req, format, err := openai.DecodeEmbedRequest(body)
+	req, err := openai.DecodeEmbedRequest(body)
 	if err != nil {
 		s.writeEmbeddingsError(w, r, nil, err)
 		return
@@ -39,9 +39,9 @@ func (s *Server) handleEmbeddings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 响应里写回调用方请求的模型名，不是上游那边的：请求的可能是路由名
+	// 上游的应答原样写回去，只把模型名换回调用方请求的：请求的可能是路由名
 	forwardTarget(w, res.Target.Upstream.ID, res.Target.Model)
-	writeJSON(w, http.StatusOK, openai.NewEmbeddingList(req.Model, &res.EmbedResponse, format))
+	writeJSONBody(w, http.StatusOK, rewriteModel(res.Body, res.Target.Model, req.Model))
 }
 
 // writeEmbeddingsError 把转发向量请求时出的错返回给调用方。

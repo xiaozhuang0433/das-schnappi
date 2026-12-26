@@ -1,0 +1,589 @@
+package upstream
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"testing/iotest"
+	"time"
+
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
+)
+
+// newFakeOpenAI 起一个讲 OpenAI 格式的测试服务并返回指向它的适配器。handler 负责应答，可以顺便检查收到的请求。
+func newFakeOpenAI(t *testing.T, handler http.HandlerFunc) (*ollamaProvider, Upstream) {
+	t.Helper()
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return &ollamaProvider{client: srv.Client(), chatClient: srv.Client()},
+		Upstream{ID: "fake", Type: TypeOllama, BaseURL: srv.URL}
+}
+
+// chatRequest 解一份带工具、带网关不认识的参数的对话请求。
+func chatRequest(t *testing.T, stream bool) *llm.ChatRequest {
+	t.Helper()
+	req, err := openai.DecodeChatRequest([]byte(`{
+		"model": "alias", "stream": ` + fmt.Sprint(stream) + `, "temperature": 0, "tool_choice": "required", "some_future_param": [1, 2],
+		"messages": [{"role": "user", "content": "巴黎的天气"}, {"role": "user", "content": "东京的呢"}]
+	}`))
+	if err != nil {
+		t.Fatalf("DecodeChatRequest() 报错: %v", err)
+	}
+	return req
+}
+
+// collectChunks 返回一个收集应答片段的 emit，以及读取已收集片段的函数。
+func collectChunks() (emit func([]byte) error, chunks func() [][]byte) {
+	var got [][]byte
+	return func(chunk []byte) error {
+			got = append(got, chunk)
+			return nil
+		}, func() [][]byte {
+			return got
+		}
+}
+
+// completionReply 是一份 OpenAI 格式的非流式应答。
+const completionReply = `{"id":"chatcmpl-abc","object":"chat.completion","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"你好！很高兴见到你。","tool_calls":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":12,"total_tokens":20}}`
+
+func TestOllamaProvider_Chat_NonStream(t *testing.T) {
+	var gotMethod, gotPath, gotType, gotAccept string
+	var gotBody []byte
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotType, gotAccept = r.Method, r.URL.Path, r.Header.Get("Content-Type"), r.Header.Get("Accept")
+		gotBody, _ = io.ReadAll(r.Body)
+		io.WriteString(w, completionReply)
+	})
+	req := chatRequest(t, false)
+	req.Model = "upstream-model" // 转发时模型名已经换成上游那边的
+	emit, chunks := collectChunks()
+
+	err := p.Chat(context.Background(), u, req, emit)
+
+	if err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/chat/completions" || gotType != "application/json" || gotAccept != "application/json" {
+		t.Errorf("请求应为 POST /v1/chat/completions（JSON），实际 %s %s（%s，Accept %s）", gotMethod, gotPath, gotType, gotAccept)
+	}
+	// 顶层只换了 model、messages：别的字段原样带给上游，包括网关不认识的
+	var sent map[string]json.RawMessage
+	if err := json.Unmarshal(gotBody, &sent); err != nil {
+		t.Fatalf("发给上游的请求体不是 JSON: %v", err)
+	}
+	if string(sent["model"]) != `"upstream-model"` || string(sent["temperature"]) != "0" || string(sent["tool_choice"]) != `"required"` ||
+		string(sent["some_future_param"]) != "[1, 2]" || string(sent["stream"]) != "false" {
+		t.Errorf("发给上游的请求体不符合预期: %s", gotBody)
+	}
+	var messages []map[string]json.RawMessage
+	if err := json.Unmarshal(sent["messages"], &messages); err != nil || len(messages) != 2 || string(messages[1]["content"]) != `"东京的呢"` {
+		t.Errorf("发给上游的消息不符合预期: %s（%v）", sent["messages"], err)
+	}
+
+	// 应答原样交给 emit 一次：一个字节都不改
+	if got := chunks(); len(got) != 1 || strings.TrimSpace(string(got[0])) != completionReply {
+		t.Errorf("应答应原样交出去，实际 %q", got)
+	}
+}
+
+func TestOllamaProvider_Chat_ForwardsWhatItCannotInterpret(t *testing.T) {
+	var gotBody []byte
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		io.WriteString(w, completionReply)
+	})
+	emit, _ := collectChunks()
+	// 图片、reasoning_content、tool_choice 指定函数、思考的档位：网关一概不解释，原样带到
+	body := `{"model":"m","messages":[
+		{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},
+		{"role":"assistant","content":null,"reasoning_content":"想一想","tool_calls":[{"id":"call_1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"call_1","content":"结果"}],
+		"tool_choice":{"type":"function","function":{"name":"f"}},"reasoning_effort":"high"}`
+	req, err := openai.DecodeChatRequest([]byte(body))
+	if err != nil {
+		t.Fatalf("DecodeChatRequest() 报错: %v", err)
+	}
+
+	if err := p.Chat(context.Background(), u, req, emit); err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	var sent map[string]json.RawMessage
+	json.Unmarshal(gotBody, &sent)
+	for key, want := range map[string]string{
+		"tool_choice":      `{"type":"function","function":{"name":"f"}}`,
+		"reasoning_effort": `"high"`,
+	} {
+		if compact(t, sent[key]) != want {
+			t.Errorf("发给上游的 %s = %s，期望 %s", key, sent[key], want)
+		}
+	}
+	sentMessages := compact(t, sent["messages"])
+	for _, want := range []string{`"image_url"`, `"data:image/png;base64,AA=="`, `"reasoning_content":"想一想"`, `"tool_call_id":"call_1"`} {
+		if !strings.Contains(sentMessages, want) {
+			t.Errorf("发给上游的消息里应有 %s，实际 %s", want, sentMessages)
+		}
+	}
+}
+
+// streamReply 是 OpenAI 格式的流式应答，一行一个事件。
+var streamReply = []string{
+	`data: {"id":"chatcmpl-abc","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"你"},"logprobs":null,"finish_reason":null}]}` + "\n",
+	"\n",
+	`data: {"id":"chatcmpl-abc","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{"content":"好"},"logprobs":null,"finish_reason":null}]}` + "\n",
+	"\n",
+	`data: {"id":"chatcmpl-abc","object":"chat.completion.chunk","model":"m","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}` + "\n",
+	"\n",
+	"data: [DONE]\n",
+	"\n",
+}
+
+func TestOllamaProvider_Chat_Stream(t *testing.T) {
+	var gotAccept string
+	var gotBody []byte
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+		gotBody, _ = io.ReadAll(r.Body)
+		gotAccept = r.Header.Get("Accept")
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, line := range streamReply {
+			io.WriteString(w, line)
+			w.(http.Flusher).Flush()
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	emit, chunks := collectChunks()
+
+	if err := p.Chat(context.Background(), u, chatRequest(t, true), emit); err != nil {
+		t.Fatalf("Chat() 报错: %v", err)
+	}
+	if gotAccept != "text/event-stream" || !strings.Contains(string(gotBody), `"stream":true`) {
+		t.Errorf("流式请求应要 SSE、带上 stream=true，实际 Accept=%s，请求体 %s", gotAccept, gotBody)
+	}
+	// 读到哪里交到哪里：每一行原样交出去，先后不变，不攒到最后
+	got := chunks()
+	if len(got) != len(streamReply) {
+		t.Fatalf("应逐行交出 %d 段，实际 %d 段: %q", len(streamReply), len(got), got)
+	}
+	for i := range streamReply {
+		if string(got[i]) != streamReply[i] {
+			t.Errorf("第 %d 行 = %q，期望 %q", i+1, got[i], streamReply[i])
+		}
+	}
+}
+
+// statusHandler 回应一个出错的状态码和一段应答体。
+func statusHandler(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		io.WriteString(w, body)
+	}
+}
+
+// 上游用出错的状态码报错：流式、非流式都一样，在读应答体之前就知道了。
+func TestOllamaProvider_Chat_ErrorStatus(t *testing.T) {
+	tests := []struct {
+		name     string
+		handler  http.HandlerFunc
+		status   int
+		upstream string
+	}{
+		{
+			name: "模型不存在（OpenAI 格式的错误）", status: 404, upstream: "model 'nope' not found",
+			handler: statusHandler(http.StatusNotFound, `{"error":{"message":"model 'nope' not found","type":"api_error","param":null,"code":null}}`),
+		},
+		{
+			name: "上游认为请求不合法", status: 400, upstream: "invalid prompt",
+			handler: statusHandler(http.StatusBadRequest, `{"error":"invalid prompt"}`),
+		},
+		{
+			name: "模型不支持这个接口", status: 501, upstream: "does not support embeddings",
+			handler: statusHandler(http.StatusNotImplemented, `{"error":{"message":"does not support embeddings","type":"api_error"}}`),
+		},
+		{
+			name: "状态码说明不了什么", status: 502, upstream: `<html>502 Bad Gateway</html>`,
+			handler: statusHandler(http.StatusBadGateway, `<html>502 Bad Gateway</html>`),
+		},
+	}
+	for _, tt := range tests {
+		for _, stream := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/流式=%v", tt.name, stream), func(t *testing.T) {
+				p, u := newFakeOpenAI(t, tt.handler)
+				emit, chunks := collectChunks()
+
+				err := p.Chat(context.Background(), u, chatRequest(t, stream), emit)
+
+				var e *Error
+				if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) {
+					t.Fatalf("应返回属于 ErrUpstream 的 *Error，实际 %#v", err)
+				}
+				if e.Status != tt.status || e.UpstreamMessage != tt.upstream {
+					t.Errorf("Status=%d UpstreamMessage=%q，期望 %d %q", e.Status, e.UpstreamMessage, tt.status, tt.upstream)
+				}
+				if !strings.Contains(err.Error(), tt.upstream) || len(chunks()) != 0 {
+					t.Errorf("说明应带上上游给的说明，且什么都没交出去: %v（%q）", err, chunks())
+				}
+			})
+		}
+	}
+}
+
+// 状态码是 200，应答的内容却不对，或者根本是一条错误：这时流式和非流式的表现不同。
+func TestOllamaProvider_Chat_BadReply(t *testing.T) {
+	cut := func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, streamReply[0]) }
+	tests := []struct {
+		name     string
+		stream   bool
+		handler  http.HandlerFunc
+		kind     error
+		upstream string // 上游给的说明；不是上游出错时为空
+		want     string // 网关的说明里应包含的内容
+		emitted  int    // 出错之前已经交给调用方的段数
+	}{
+		{
+			name: "非流式：应答不是 JSON", kind: ErrBadResponse, want: "对话响应不是一个 JSON 对象",
+			handler: func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "<html>登录页</html>") },
+		},
+		{
+			name: "非流式：应答是空的", kind: ErrBadResponse, want: "对话响应不是一个 JSON 对象",
+			handler: func(w http.ResponseWriter, _ *http.Request) {},
+		},
+		{
+			name: "非流式：应答不是对象", kind: ErrBadResponse, want: "对话响应不是一个 JSON 对象",
+			handler: func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `[1,2]`) },
+		},
+		{
+			name: "非流式：应答里是一条错误", kind: ErrUpstream, upstream: "the input length exceeds the context length", want: "input length exceeds",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, `{"error":{"message":"the input length exceeds the context length","type":"api_error","param":null,"code":null}}`)
+			},
+		},
+		{
+			name: "流式：内容不是事件流", stream: true, kind: ErrBadResponse, want: "没有按事件流应答",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, "<!DOCTYPE html>\n<html>登录页</html>\n")
+			},
+		},
+		{
+			name: "流式：应答是一个普通的 JSON 对象，不是流", stream: true, kind: ErrBadResponse, want: "没有按事件流应答",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, completionReply)
+			},
+		},
+		{
+			name: "流式：应答不是流，是一条错误", stream: true, kind: ErrUpstream, upstream: "模型加载失败",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, `{"error":{"message":"模型加载失败","type":"api_error"}}`)
+			},
+		},
+		{
+			name: "流式：应答是空的", stream: true, kind: ErrBadResponse, want: "断了",
+			handler: func(w http.ResponseWriter, _ *http.Request) {},
+		},
+		{
+			name: "流式：在结束前断了", stream: true, kind: ErrBadResponse, want: "断了", emitted: 1, handler: cut,
+		},
+		{
+			name: "流式：一上来就是一条错误", stream: true, kind: ErrUpstream, upstream: "the input length exceeds the context length",
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, `data: {"error":{"message":"the input length exceeds the context length","type":"api_error","param":null,"code":null}}`+"\n")
+			},
+		},
+		{
+			name: "流式：流到中途返回错误", stream: true, kind: ErrUpstream, upstream: "context window exceeded", emitted: 1,
+			handler: func(w http.ResponseWriter, _ *http.Request) {
+				io.WriteString(w, streamReply[0]+`data: {"error":{"message":"context window exceeded","type":"api_error"}}`+"\n")
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, u := newFakeOpenAI(t, tt.handler)
+			emit, chunks := collectChunks()
+
+			err := p.Chat(context.Background(), u, chatRequest(t, tt.stream), emit)
+
+			var e *Error
+			if !errors.As(err, &e) || !errors.Is(err, tt.kind) {
+				t.Fatalf("应返回 *Error 且属于 %v，实际 %#v", tt.kind, err)
+			}
+			if e.Status != 0 || e.UpstreamMessage != tt.upstream {
+				t.Errorf("Status=%d UpstreamMessage=%q，期望 0 %q", e.Status, e.UpstreamMessage, tt.upstream)
+			}
+			if !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("说明应包含 %q，实际: %v", tt.want, err)
+			}
+			// 出错之前交出去的收不回来，出错的那一行不交
+			if len(chunks()) != tt.emitted {
+				t.Errorf("出错前应交出 %d 段，实际 %d 段: %q", tt.emitted, len(chunks()), chunks())
+			}
+		})
+	}
+}
+
+// 回答的内容里出现 error 这个词、或者带着值为 null 的 error 字段，都不是出错。
+func TestStreamError_OnlyRealErrors(t *testing.T) {
+	for _, line := range []string{
+		"\n",
+		"data: [DONE]\n",
+		`data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"error handling in Go: errors.Is 和 errors.As"},"logprobs":null,"finish_reason":null}]}` + "\n",
+		`data: {"id":"chatcmpl-1","error":null,"choices":[{"index":0,"delta":{"content":"好"},"finish_reason":"stop"}]}` + "\n",
+		`data: {"id":"chatcmpl-1","choices":[{"delta":{"content":"{"error": "not top level"}"}}]}` + "\n",
+		": keep-alive\n",
+		"event: ping\n",
+	} {
+		if err := streamError([]byte(line)); err != nil {
+			t.Errorf("%q 不是出错，实际判成了 %v", line, err)
+		}
+	}
+	for _, tt := range []struct{ line, want string }{
+		{`data: {"error":{"message":"oops","type":"api_error"}}` + "\n", "oops"},
+		{`data: {"error":"oops"}` + "\n", "oops"},
+		{"data:{\"error\":{\"message\":\"oops\"}}\n", "oops"},
+		{`  data: {"error":{"message":"oops"}}`, "oops"}, // 行尾没有换行
+	} {
+		err := streamError([]byte(tt.line))
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.UpstreamMessage != tt.want || e.Status != 0 {
+			t.Errorf("%q 应判成上游出错（%q），实际 %#v", tt.line, tt.want, err)
+		}
+	}
+}
+
+// 流的第一行必须是事件流的写法：以 data: 这类字段名开头，或者是注释、空行。
+func TestIsEventLine(t *testing.T) {
+	for _, line := range []string{"data: {\"a\":1}\n", "\n", ": keep-alive\n", "event: ping\n", "id: 1\n", "retry: 100\n", "  data: x\n", "data:[DONE]"} {
+		if !isEventLine([]byte(line)) {
+			t.Errorf("%q 应算事件流的写法", line)
+		}
+		if err := offStreamError([]byte(line)); err != nil {
+			t.Errorf("%q 是事件流的写法，不应报错，实际 %v", line, err)
+		}
+	}
+	for _, line := range []string{"<html>登录页</html>\n", "{\"error\":{\"message\":\"oops\"}}\n", "data\n", "{\n  \"error\": \"多行的\"\n}"} {
+		if isEventLine([]byte(line)) {
+			t.Errorf("%q 不应算事件流的写法", line)
+		}
+	}
+	err := offStreamError([]byte("{\"error\":{\"message\":\"oops\"}}\n"))
+	var e *Error
+	if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.UpstreamMessage != "oops" {
+		t.Errorf("不是流、而是一条错误时应按上游出错处理，实际 %#v", err)
+	}
+	// 不是事件流，也不是一条完整的错误（比如多行写法的 JSON 的第一行、网页）：按应答格式不对处理
+	for _, line := range []string{"{\n", "<!DOCTYPE html>\n", "data\n"} {
+		if err := offStreamError([]byte(line)); !errors.Is(err, ErrBadResponse) {
+			t.Errorf("%q 不是事件流的写法，应按应答格式不对处理，实际 %#v", line, err)
+		}
+	}
+}
+
+// 结束标记交出去之后连接断了：结果已经完整，不算出错。没有结束标记就断，才算。
+func TestRelayStream_Disconnect(t *testing.T) {
+	cut := errors.New("connection reset by peer")
+	t.Run("结束标记之后断开", func(t *testing.T) {
+		emit, chunks := collectChunks()
+		reader := io.MultiReader(strings.NewReader(strings.Join(streamReply, "")), iotest.ErrReader(cut))
+
+		err := relayStream(context.Background(), reader, emit)
+
+		if err != nil || len(chunks()) != len(streamReply) {
+			t.Errorf("结束后断开应算成功，实际 err=%v，交出 %d 段", err, len(chunks()))
+		}
+	})
+	t.Run("结束标记之前断开", func(t *testing.T) {
+		emit, chunks := collectChunks()
+		reader := io.MultiReader(strings.NewReader(streamReply[0]+streamReply[1]), iotest.ErrReader(cut))
+
+		err := relayStream(context.Background(), reader, emit)
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), cut.Error()) || len(chunks()) != 2 {
+			t.Errorf("应按应答格式不对处理并带上断开的原因，实际 %#v（交出 %d 段）", err, len(chunks()))
+		}
+	})
+}
+
+func TestOllamaProvider_Chat_StopsWhenEmitterFails(t *testing.T) {
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+		for _, line := range streamReply {
+			io.WriteString(w, line)
+		}
+	})
+	calls := 0
+	stop := errors.New("调用方已经断开")
+
+	err := p.Chat(context.Background(), u, chatRequest(t, true), func([]byte) error {
+		calls++
+		return stop
+	})
+
+	// emit 出错时要原样返回那个错误，并且不再继续读
+	if !errors.Is(err, stop) || calls != 1 {
+		t.Errorf("应原样返回 emit 的错误并停止，实际 err=%v，emit 被调用 %d 次", err, calls)
+	}
+}
+
+func TestOllamaProvider_Chat_Unreachable(t *testing.T) {
+	closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	closed.Close()
+	p := &ollamaProvider{client: &http.Client{}, chatClient: &http.Client{}}
+	u := Upstream{ID: "x", Type: TypeOllama, BaseURL: closed.URL}
+	emit, _ := collectChunks()
+
+	err := p.Chat(context.Background(), u, chatRequest(t, false), emit)
+
+	if !errors.Is(err, ErrUnreachable) || !strings.Contains(err.Error(), "连接不上") {
+		t.Errorf("连不上上游应返回 ErrUnreachable，实际: %v", err)
+	}
+}
+
+func TestOllamaProvider_Chat_CancelledContext(t *testing.T) {
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, completionReply) })
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	emit, _ := collectChunks()
+
+	err := p.Chat(ctx, u, chatRequest(t, false), emit)
+
+	// 既能按「连不上上游」归类，也能按 context.Canceled 判断
+	if !errors.Is(err, ErrUnreachable) || !errors.Is(err, context.Canceled) {
+		t.Errorf("ctx 取消时应返回可按两种方式判断的错误，实际: %v", err)
+	}
+}
+
+// 数据面的请求要等模型加载，可能很久：用的是不设超时的那一个 client，不是探测、列模型用的那个。
+func TestOllamaProvider_Chat_WaitsForTheModel(t *testing.T) {
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, completionReply) })
+	p.client = &http.Client{Transport: brokenTransport{}}
+	emit, _ := collectChunks()
+
+	if err := p.Chat(context.Background(), u, chatRequest(t, false), emit); err != nil {
+		t.Errorf("数据面请求不应走带超时的 client，实际报错: %v", err)
+	}
+}
+
+// brokenTransport 是一个一定失败的 Transport。
+type brokenTransport struct{}
+
+func (brokenTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, fmt.Errorf("这个 client 不该被用到")
+}
+
+func TestOllamaProvider_Embed(t *testing.T) {
+	var gotMethod, gotPath, gotAccept string
+	var gotBody []byte
+	p, u := newFakeOpenAI(t, func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotAccept = r.Method, r.URL.Path, r.Header.Get("Accept")
+		gotBody, _ = io.ReadAll(r.Body)
+		io.WriteString(w, `{"object":"list","data":[{"object":"embedding","embedding":[0.1,-0.2],"index":0}],"model":"m","usage":{"prompt_tokens":2,"total_tokens":2}}`)
+	})
+	req, err := openai.DecodeEmbedRequest([]byte(`{"model":"alias","input":"你好","dimensions":256,"encoding_format":"base64"}`))
+	if err != nil {
+		t.Fatalf("DecodeEmbedRequest() 报错: %v", err)
+	}
+
+	got, err := p.Embed(context.Background(), u, req)
+
+	if err != nil {
+		t.Fatalf("Embed() 报错: %v", err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/v1/embeddings" || gotAccept != "application/json" {
+		t.Errorf("请求应为 POST /v1/embeddings（JSON），实际 %s %s（Accept %s）", gotMethod, gotPath, gotAccept)
+	}
+	// 模型名换成上游那边的；调用方请求里本来就是上游的名字时原样
+	if want := `{"dimensions":256,"encoding_format":"base64","input":"你好","model":"alias"}`; string(gotBody) != want {
+		t.Errorf("发给上游的请求体不符合预期:\n实际 %s\n期望 %s", gotBody, want)
+	}
+	// 应答原样交回去
+	if !strings.HasPrefix(string(got), `{"object":"list","data":[{"object":"embedding","embedding":[0.1,-0.2],"index":0}]`) {
+		t.Errorf("应答应原样交出去，实际 %s", got)
+	}
+}
+
+func TestOllamaProvider_Embed_Errors(t *testing.T) {
+	t.Run("上游报错", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusNotImplemented)
+			io.WriteString(w, `{"error":{"message":"This server does not support embeddings","type":"api_error"}}`)
+		})
+		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
+
+		_, err := p.Embed(context.Background(), u, req)
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.Status != 501 || e.UpstreamMessage != "This server does not support embeddings" {
+			t.Errorf("不符合预期: %#v", err)
+		}
+	})
+	t.Run("应答不是 JSON", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, `nope`) })
+		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
+
+		_, err := p.Embed(context.Background(), u, req)
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "向量响应不是一个 JSON 对象") {
+			t.Errorf("不符合预期: %#v", err)
+		}
+	})
+	t.Run("状态码是 200，应答里是一条错误", func(t *testing.T) {
+		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) {
+			io.WriteString(w, `{"error":{"message":"dimensions 2000 exceeds embedding length 1024","type":"api_error"}}`)
+		})
+		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
+
+		_, err := p.Embed(context.Background(), u, req)
+
+		var e *Error
+		if !errors.As(err, &e) || !errors.Is(err, ErrUpstream) || e.UpstreamMessage != "dimensions 2000 exceeds embedding length 1024" {
+			t.Errorf("不符合预期: %#v", err)
+		}
+	})
+	t.Run("连不上", func(t *testing.T) {
+		closed := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+		closed.Close()
+		req, _ := openai.DecodeEmbedRequest([]byte(`{"model":"m","input":"你好"}`))
+
+		_, err := (&ollamaProvider{client: &http.Client{}, chatClient: &http.Client{}}).Embed(context.Background(),
+			Upstream{ID: "x", Type: TypeOllama, BaseURL: closed.URL}, req)
+
+		if !errors.Is(err, ErrUnreachable) {
+			t.Errorf("连不上上游应返回 ErrUnreachable，实际: %v", err)
+		}
+	})
+}
+
+func TestChatProviderFor(t *testing.T) {
+	if _, ok := ChatProviderFor(Upstream{Type: TypeOllama}); !ok {
+		t.Error("ollama 类型应支持对话")
+	}
+	if _, ok := ChatProviderFor(Upstream{Type: "nope"}); ok {
+		t.Error("没有登记的类型不应返回对话适配器")
+	}
+}
+
+func TestEmbedProviderFor(t *testing.T) {
+	if _, ok := EmbedProviderFor(Upstream{Type: TypeOllama}); !ok {
+		t.Error("ollama 类型应支持向量")
+	}
+	if _, ok := EmbedProviderFor(Upstream{Type: "nope"}); ok {
+		t.Error("没有登记的类型不应返回向量适配器")
+	}
+}
+
+// compact 只去掉 JSON 里无关紧要的空白，字段的先后不动。
+func compact(t *testing.T, raw []byte) string {
+	t.Helper()
+	var out bytes.Buffer
+	if err := json.Compact(&out, raw); err != nil {
+		t.Fatalf("不是合法 JSON: %v（%s）", err, raw)
+	}
+	return out.String()
+}

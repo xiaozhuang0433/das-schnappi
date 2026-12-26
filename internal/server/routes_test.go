@@ -94,7 +94,7 @@ func TestRouteManagement(t *testing.T) {
 	wantStatus(t, chat, http.StatusOK)
 	var res completion
 	decodeJSON(t, chat, &res)
-	if res.Model != "chat" || res.SystemFingerprint != "fp_ollama" {
+	if res.Model != "chat" {
 		t.Errorf("响应里应写回调用方请求的模型名，实际 %+v", res)
 	}
 	if chat.Header().Get(upstreamHeader) != "b" || chat.Header().Get(modelHeader) != "qwen2.5:7b" {

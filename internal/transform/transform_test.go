@@ -1,6 +1,7 @@
 package transform
 
 import (
+	"encoding/json"
 	"reflect"
 	"sync"
 	"testing"
@@ -130,23 +131,59 @@ func TestApply(t *testing.T) {
 }
 
 func TestApply_DoesNotTouchOtherFields(t *testing.T) {
-	temp, maxTokens := 0.5, 100
+	// 请求里网关不解释的部分：规则只动 messages，别的一概不碰
+	fields := map[string]json.RawMessage{
+		"tools":            json.RawMessage(`[{"type":"function"}]`),
+		"reasoning_effort": json.RawMessage(`"low"`),
+		"stream":           json.RawMessage(`true`),
+	}
 	req := &llm.ChatRequest{
-		Model:            "qwen2.5:7b",
-		Messages:         []llm.Message{msg(llm.RoleUser, "你好"), msg(llm.RoleSystem, "指令")},
-		Temperature:      &temp,
-		MaxTokens:        &maxTokens,
-		Stop:             []string{"。"},
-		JSONMode:         true,
-		Stream:           true,
-		FrequencyPenalty: new(float64),
+		Model:    "qwen2.5:7b",
+		Messages: []llm.Message{msg(llm.RoleUser, "你好"), msg(llm.RoleSystem, "指令")},
+		Stream:   true,
+		Fields:   fields,
 	}
 
 	newTransformer(t, Config{}).Apply(Context{ProviderType: "ollama", Model: "qwen2.5:7b"}, req)
 
-	if req.Model != "qwen2.5:7b" || *req.Temperature != 0.5 || *req.MaxTokens != 100 || len(req.Stop) != 1 ||
-		!req.JSONMode || !req.Stream || req.FrequencyPenalty == nil || *req.FrequencyPenalty != 0 {
+	if req.Model != "qwen2.5:7b" || !req.Stream || !reflect.DeepEqual(req.Fields, fields) {
 		t.Errorf("转换规则不应改动消息以外的字段，实际 %+v", req)
+	}
+}
+
+// 带图片这类网关不解释的内容的消息只挪位置，不和别的消息合并：合并只能并文字，并了就会把图片弄丢。
+func TestApply_LeavesOpaqueMessagesAlone(t *testing.T) {
+	opaque := func(role llm.Role, text string) llm.Message {
+		return llm.Message{Role: role, Content: text, Opaque: true, Raw: json.RawMessage(`{"role":"` + string(role) + `","content":[{"type":"text","text":"` + text + `"},{"type":"image_url"}]}`)}
+	}
+	req := &llm.ChatRequest{Messages: []llm.Message{
+		msg(llm.RoleUser, "一"),
+		opaque(llm.RoleUser, "二"),
+		opaque(llm.RoleUser, "三"),
+		msg(llm.RoleUser, "四"),
+		msg(llm.RoleAssistant, "好"),
+	}}
+	copyOf := append([]llm.Message(nil), req.Messages...)
+
+	// 这一家要求角色交替
+	changes := newTransformer(t, Config{}).Apply(Context{Model: "mistral-nemo"}, req)
+
+	want := []llm.Message{msg(llm.RoleUser, "一"), opaque(llm.RoleUser, "二"), opaque(llm.RoleUser, "三"), msg(llm.RoleUser, "四"), msg(llm.RoleAssistant, "好")}
+	if !reflect.DeepEqual(req.Messages, want) || len(changes) != 0 {
+		t.Errorf("带图片的消息前后都不该合并:\n实际 %+v\n改动 %+v", req.Messages, changes)
+	}
+	for i := range copyOf {
+		if !reflect.DeepEqual(req.Messages[i], copyOf[i]) {
+			t.Errorf("第 %d 条消息被动过了: %+v", i+1, req.Messages[i])
+		}
+	}
+
+	// 不带图片的两条相邻消息照常合并
+	req = &llm.ChatRequest{Messages: []llm.Message{msg(llm.RoleUser, "一"), msg(llm.RoleUser, "二"), opaque(llm.RoleAssistant, "看图"), msg(llm.RoleAssistant, "好")}}
+	newTransformer(t, Config{}).Apply(Context{Model: "mistral-nemo"}, req)
+	want = []llm.Message{msg(llm.RoleUser, "一\n\n二"), opaque(llm.RoleAssistant, "看图"), msg(llm.RoleAssistant, "好")}
+	if !reflect.DeepEqual(req.Messages, want) {
+		t.Errorf("不符合预期:\n实际 %+v\n期望 %+v", req.Messages, want)
 	}
 }
 

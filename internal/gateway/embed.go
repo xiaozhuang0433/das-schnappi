@@ -15,7 +15,8 @@ var embedProviderFor = upstream.EmbedProviderFor
 type Embedding struct {
 	// Target 是应答这次请求的上游，和它那边的模型名。
 	Target Target
-	llm.EmbedResponse
+	// Body 是上游的应答体，原样（入口协议的格式），网关不解释它。
+	Body []byte
 }
 
 // Embed 把一次向量请求发给上游。
@@ -25,7 +26,7 @@ type Embedding struct {
 // 应答的格式不对——就换下一个，每个目标最多试一次。调用方断开不换目标。
 //
 // 全部目标都失败时，返回第一个目标的错误，说明里附上其余目标失败的原因。这时返回的 Embedding 不是 nil：
-// 它的 Target 是第一个试过的目标，向量是空的，用来在响应头和日志里说明请求发给了谁。选不出去处时 Embedding 为 nil。
+// 它的 Target 是第一个试过的目标，Body 是空的，用来在响应头和日志里说明请求发给了谁。选不出去处时 Embedding 为 nil。
 //
 // 向量请求没有消息结构，不做结构转换，也不留转换记录。
 func (s *Service) Embed(ctx context.Context, req *llm.EmbedRequest, trace string) (*Embedding, error) {
@@ -46,10 +47,10 @@ func (s *Service) Embed(ctx context.Context, req *llm.EmbedRequest, trace string
 			// 改的是副本上的模型名，不动调用方传进来的请求
 			attempt := *req
 			attempt.Model = target.Model
-			var res llm.EmbedResponse
-			res, err = provider.Embed(ctx, target.Upstream, &attempt)
+			var body []byte
+			body, err = provider.Embed(ctx, target.Upstream, &attempt)
 			if err == nil {
-				return &Embedding{Target: target, EmbedResponse: res}, nil
+				return &Embedding{Target: target, Body: body}, nil
 			}
 			if first == nil {
 				first = &Embedding{Target: target}

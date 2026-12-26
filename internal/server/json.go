@@ -23,6 +23,14 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
+// writeJSONBody 以 JSON 写出响应，应答体是现成的（上游的原样应答），不再编码。
+func writeJSONBody(w http.ResponseWriter, status int, body []byte) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	// 写失败时响应头已经发出、状态码改不了，只能由访问日志体现
+	_, _ = w.Write(body)
+}
+
 // handleAPINotFound 统一回应 /api/ 下没有登记的接口。
 func handleAPINotFound(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusNotFound, errorBody{Message: "接口不存在: " + r.Method + " " + r.URL.Path})

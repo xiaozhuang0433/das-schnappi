@@ -2,9 +2,10 @@ package server
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,8 +13,6 @@ import (
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/auth"
 	"github.com/xiaozhuang0433/das-schnappi/internal/config"
-	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
-	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 	"github.com/xiaozhuang0433/das-schnappi/internal/settings"
 	"github.com/xiaozhuang0433/das-schnappi/internal/store"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
@@ -22,22 +21,36 @@ import (
 // chatBody 是一份普通的对话请求：system 消息故意放在靠后的位置，让转换规则有的可做。
 const chatBody = `{"model":"qwen2.5:7b","messages":[{"role":"user","content":"你好"},{"role":"system","content":"指令"}]}`
 
-// chatOllama 是一个行为像 Ollama 的测试服务：应答 /api/chat、/api/embed 和 /api/tags，并记下最近一次收到的对话或向量请求。
-// 请求里的模型名决定它怎么应答：正常模型照常回答；missing 返回 404；rejected 返回 400；
-// broken-stream 流到一半就断开；tools、single-tool、no-tools 是会用工具的模型（见 toolModelReply）。
+// completionReply 是假上游的非流式应答（OpenAI 的格式）。带着一个网关不认识的字段 some_future_field，用来看应答是不是原样交回的。
+const completionReply = `{"id":"chatcmpl-fake","object":"chat.completion","created":1798600000,"model":"qwen2.5:7b","system_fingerprint":"fp_fake","choices":[{"index":0,"message":{"role":"assistant","content":"你好！很高兴见到你。","refusal":null},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":12,"total_tokens":20},"some_future_field":{"x": 1}}`
+
+// streamLines 是假上游的流式应答（OpenAI 的格式），每一项是流里的一行：开头的角色分片、两段文本、带用量的收尾分片、结束标记，行间用空行隔开。
+var streamLines = []string{
+	`data: {"id":"chatcmpl-fake","object":"chat.completion.chunk","created":1798600000,"model":"qwen2.5:7b","system_fingerprint":"fp_fake","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}]}`,
+	``,
+	`data: {"id":"chatcmpl-fake","object":"chat.completion.chunk","created":1798600000,"model":"qwen2.5:7b","system_fingerprint":"fp_fake","choices":[{"index":0,"delta":{"content":"你好"},"logprobs":null,"finish_reason":null}]}`,
+	``,
+	`data: {"id":"chatcmpl-fake","object":"chat.completion.chunk","created":1798600000,"model":"qwen2.5:7b","system_fingerprint":"fp_fake","choices":[{"index":0,"delta":{"content":"！"},"logprobs":null,"finish_reason":null}]}`,
+	``,
+	`data: {"id":"chatcmpl-fake","object":"chat.completion.chunk","created":1798600000,"model":"qwen2.5:7b","system_fingerprint":"fp_fake","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"stop"}],"usage":{"prompt_tokens":8,"completion_tokens":6,"total_tokens":14}}`,
+	``,
+	`data: [DONE]`,
+	``,
+}
+
+// chatOllama 是一个行为像 Ollama 的 OpenAI 兼容接口的测试服务：应答 /v1/chat/completions、/v1/embeddings 和 /api/tags
+// （列模型仍然走 Ollama 自己的接口），并记下最近一次收到的对话或向量请求。
+// 请求里的模型名决定它怎么应答：正常模型照常回答；missing 返回 404；rejected 返回 400；html 回一个网页；
+// broken-stream 流到一半就断开；error-in-stream 的流第一行就是一条错误；
+// tools、single-tool、no-tools 是会用工具的模型（见 tools_test.go）。
 type chatOllama struct {
 	*httptest.Server
 	mu   sync.Mutex
 	last map[string]any
+	// raw 是最近一次收到的请求体的原文。
+	raw string
 	// chats 是一共收到多少个对话请求。
 	chats atomic.Int32
-}
-
-// streamReply 是 chatOllama 的流式应答（逐行 JSON，格式取自 Ollama 官方文档的示例）。
-var streamReply = []string{
-	`{"model":"qwen2.5:7b","created_at":"2026-12-24T09:00:00.000000001+08:00","message":{"role":"assistant","content":"你好"},"done":false}`,
-	`{"model":"qwen2.5:7b","created_at":"2026-12-24T09:00:00.100000001+08:00","message":{"role":"assistant","content":"！"},"done":false}`,
-	`{"model":"qwen2.5:7b","created_at":"2026-12-24T09:00:00.200000001+08:00","message":{"role":"assistant","content":""},"done_reason":"stop","done":true,"prompt_eval_count":8,"eval_count":6}`,
 }
 
 func newFakeOllama(t *testing.T) *chatOllama {
@@ -47,40 +60,40 @@ func newFakeOllama(t *testing.T) *chatOllama {
 	mux.HandleFunc("/api/tags", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"models":[{"model":"qwen2.5:7b","details":{"family":"qwen2"}},{"model":"llama3.2:3b","details":{"family":"llama"}}]}`))
 	})
-	mux.HandleFunc("/api/embed", func(w http.ResponseWriter, r *http.Request) {
-		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+	mux.HandleFunc("/v1/embeddings", func(w http.ResponseWriter, r *http.Request) {
+		req, ok := f.remember(w, r)
+		if !ok {
 			return
 		}
-		f.mu.Lock()
-		f.last = req
-		f.mu.Unlock()
 		embedModelReply(w, req)
 	})
-	mux.HandleFunc("/api/chat", func(w http.ResponseWriter, r *http.Request) {
-		var req map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.WriteHeader(http.StatusBadRequest)
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		req, ok := f.remember(w, r)
+		if !ok {
 			return
 		}
-		f.mu.Lock()
-		f.last = req
-		f.mu.Unlock()
 		f.chats.Add(1)
 
 		stream, _ := req["stream"].(bool)
 		switch req["model"] {
 		case "missing":
-			w.WriteHeader(http.StatusNotFound)
-			_, _ = w.Write([]byte(`{"error":"model 'missing' not found"}`))
+			replyError(w, http.StatusNotFound, "model 'missing' not found")
 			return
 		case "rejected":
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid prompt"}`))
+			replyError(w, http.StatusBadRequest, "invalid prompt")
+			return
+		case "html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<!DOCTYPE html>\n<html>登录页</html>\n"))
 			return
 		case "broken-stream":
-			_, _ = w.Write([]byte(streamReply[0] + "\n"))
+			w.Header().Set("Content-Type", "text/event-stream")
+			// 交出开头的分片，然后没有结束标记就断了
+			_, _ = w.Write([]byte(streamLines[0] + "\n" + streamLines[1] + "\n"))
+			return
+		case "error-in-stream":
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte(`data: {"error":{"message":"模型加载失败","type":"api_error","param":null,"code":null}}` + "\n"))
 			return
 		case "tools", "single-tool", "no-tools":
 			// 会调用工具的模型（见 tools_test.go）；不适用时照常回答
@@ -89,10 +102,12 @@ func newFakeOllama(t *testing.T) *chatOllama {
 			}
 		}
 		if !stream {
-			_, _ = w.Write([]byte(`{"model":"qwen2.5:7b","created_at":"2026-12-24T09:00:00+08:00","message":{"role":"assistant","content":"你好！很高兴见到你。"},"done":true,"prompt_eval_count":8,"eval_count":12,"eval_duration":1000}`))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(completionReply))
 			return
 		}
-		for _, line := range streamReply {
+		w.Header().Set("Content-Type", "text/event-stream")
+		for _, line := range streamLines {
 			_, _ = w.Write([]byte(line + "\n"))
 		}
 	})
@@ -101,15 +116,36 @@ func newFakeOllama(t *testing.T) *chatOllama {
 	return f
 }
 
+// remember 解析并记下收到的请求体，返回解析出来的内容。请求体不是 JSON 时回应 400。
+func (f *chatOllama) remember(w http.ResponseWriter, r *http.Request) (map[string]any, bool) {
+	body, _ := io.ReadAll(r.Body)
+	var req map[string]any
+	if err := json.Unmarshal(body, &req); err != nil {
+		w.WriteHeader(http.StatusBadRequest)
+		return nil, false
+	}
+	f.mu.Lock()
+	f.last, f.raw = req, string(body)
+	f.mu.Unlock()
+	return req, true
+}
+
 func (f *chatOllama) upstream() upstream.Upstream {
 	return upstream.Upstream{ID: "fake", Name: "假 Ollama", Type: upstream.TypeOllama, BaseURL: f.URL}
 }
 
-// request 取上游最近一次收到的对话请求。
+// request 取上游最近一次收到的请求（解析之后的）。
 func (f *chatOllama) request() map[string]any {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.last
+}
+
+// rawRequest 取上游最近一次收到的请求体的原文。
+func (f *chatOllama) rawRequest() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.raw
 }
 
 // newProxyServer 搭一个服务实例，它的上游指向 f。
@@ -158,20 +194,17 @@ func sseData(t *testing.T, rec *httptest.ResponseRecorder) []string {
 
 // completion 是非流式响应里需要检查的字段。
 type completion struct {
-	ID                string `json:"id"`
-	Object            string `json:"object"`
-	Created           int64  `json:"created"`
-	Model             string `json:"model"`
-	SystemFingerprint string `json:"system_fingerprint"`
-	Choices           []struct {
-		Message struct {
-			Role    string  `json:"role"`
-			Content string  `json:"content"`
-			Refusal *string `json:"refusal"`
-		} `json:"message"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
-	Usage llm.Usage `json:"usage"`
+	ID    string `json:"id"`
+	Model string `json:"model"`
+}
+
+// replyError 按 OpenAI 的格式写一个出错的状态码。
+func replyError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]any{"message": message, "type": "api_error", "param": nil, "code": nil},
+	})
 }
 
 func TestChatCompletions_NonStream(t *testing.T) {
@@ -186,81 +219,90 @@ func TestChatCompletions_NonStream(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Errorf("Content-Type = %q，期望 application/json", ct)
 	}
-	var got completion
-	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
-		t.Fatalf("响应不是合法 JSON: %v", err)
-	}
-
-	if !strings.HasPrefix(got.ID, "chatcmpl-") || got.Object != openai.ObjectCompletion || got.Created == 0 ||
-		got.Model != "qwen2.5:7b" || got.SystemFingerprint != "fp_ollama" {
-		t.Errorf("响应的公共字段不符合预期: id=%q object=%q created=%d model=%q fingerprint=%q",
-			got.ID, got.Object, got.Created, got.Model, got.SystemFingerprint)
-	}
-	if len(got.Choices) != 1 {
-		t.Fatalf("应只有一个候选结果，实际 %d 个: %s", len(got.Choices), rec.Body)
-	}
-	choice := got.Choices[0]
-	if choice.Message.Role != "assistant" || choice.Message.Content != "你好！很高兴见到你。" ||
-		choice.FinishReason != "stop" || choice.Message.Refusal != nil {
-		t.Errorf("候选结果不符合预期: %+v", choice)
-	}
-	if want := (llm.Usage{PromptTokens: 8, CompletionTokens: 12, TotalTokens: 20}); got.Usage != want {
-		t.Errorf("usage = %+v，期望 %+v", got.Usage, want)
+	// 上游的应答原样交回：网关不认识的字段（some_future_field）、它自己的标识（system_fingerprint）都在
+	if rec.Body.String() != completionReply {
+		t.Errorf("应答应原样交回:\n实际 %s\n期望 %s", rec.Body, completionReply)
 	}
 
 	// 调用方能看到请求交给了谁、被哪条规则改过
 	if got := rec.Header().Get(upstreamHeader); got != "fake" {
 		t.Errorf("%s = %q，期望 fake", upstreamHeader, got)
 	}
+	if got := rec.Header().Get(modelHeader); got != "qwen2.5:7b" {
+		t.Errorf("%s = %q，期望 qwen2.5:7b", modelHeader, got)
+	}
 	if got := rec.Header().Get(transformHeader); got != "system-first" {
 		t.Errorf("%s = %q，期望 system-first", transformHeader, got)
 	}
 
-	// 上游收到的是转换之后的请求：system 在最前面
-	req := f.request()
-	if req["model"] != "qwen2.5:7b" || req["stream"] != false {
-		t.Errorf("上游收到的模型名或流式标记不对: %v", req)
-	}
-	messages, _ := req["messages"].([]any)
-	if len(messages) != 2 {
-		t.Fatalf("上游应收到 2 条消息，实际 %v", req["messages"])
-	}
-	first, _ := messages[0].(map[string]any)
-	if first["role"] != "system" || first["content"] != "指令" {
-		t.Errorf("上游收到的第一条应是 system 消息，实际 %v", messages)
+	// 上游收到的是转换之后的请求：system 在最前面，消息本身是原样
+	if got := f.rawRequest(); got != `{"messages":[{"role":"system","content":"指令"},{"role":"user","content":"你好"}],"model":"qwen2.5:7b"}` {
+		t.Errorf("上游收到的请求不符合预期:\n实际 %s", got)
 	}
 }
 
-func TestChatCompletions_ParametersForwarded(t *testing.T) {
+// 网关不认识的参数原样带给上游：不校验、不改写，支不支持由上游说了算。
+func TestChatCompletions_ForwardsOtherFields(t *testing.T) {
 	f := newFakeOllama(t)
 	h := newProxyServer(t, f).Handler()
-	body := `{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"}],"temperature":0,"top_p":0.9,` +
-		`"max_tokens":100,"stop":["。","！"],"seed":3,"frequency_penalty":0.1,"presence_penalty":0.2,"response_format":{"type":"json_object"}}`
+	body := `{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"}],` +
+		`"temperature": 0, "top_p": 0.9, "max_tokens": 100, "stop": ["。", "！"], "seed": 3, "frequency_penalty": 0.1, "presence_penalty": 0.2,` +
+		`"response_format": {"type": "json_object"}, "logprobs": true, "top_logprobs": 2, "reasoning_effort": "low", "service_tier": "auto",` +
+		`"some_future_param": {"x": [1, 2], "y": "<>&"}}`
 
 	rec := postChat(t, h, body)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d；响应: %s", rec.Code, rec.Body)
 	}
-	options, _ := f.request()["options"].(map[string]any)
-	want := map[string]any{
-		"temperature": float64(0), "top_p": 0.9, "num_predict": float64(100), "stop": []any{"。", "！"},
-		"seed": float64(3), "frequency_penalty": 0.1, "presence_penalty": 0.2,
-	}
-	for key, value := range want {
-		if !reflect.DeepEqual(options[key], value) {
-			t.Errorf("上游收到的 %s = %v，期望 %v（全部: %v）", key, options[key], value, options)
-		}
-	}
-	if len(options) != len(want) {
-		t.Errorf("上游不应收到没有设置的参数: %v", options)
-	}
-	if got := f.request()["format"]; got != "json" {
-		t.Errorf("json_object 输出格式应转成上游的 format=json，实际 %v", got)
+	// 每个字段值里面的写法和调用方给的一样；只是顶层的字段按名字排了先后，字段之间的空白不留
+	want := `{"frequency_penalty":0.1,"logprobs":true,"max_tokens":100,"messages":[{"role":"user","content":"hi"}],"model":"qwen2.5:7b",` +
+		`"presence_penalty":0.2,"reasoning_effort":"low","response_format":{"type": "json_object"},"seed":3,"service_tier":"auto",` +
+		`"some_future_param":{"x": [1, 2], "y": "<>&"},"stop":["。", "！"],"temperature":0,"top_logprobs":2,"top_p":0.9}`
+	if got := f.rawRequest(); got != want {
+		t.Errorf("上游收到的请求不符合预期:\n实际 %s\n期望 %s", got, want)
 	}
 	// 没有规则命中时不带转换记录的响应头
 	if got := rec.Header().Get(transformHeader); got != "" {
 		t.Errorf("没有命中规则时不应设置 %s，实际 %q", transformHeader, got)
+	}
+}
+
+// 网关不替上游把关：参数的写法不对、调用的历史对不上、带着图片，都交给上游去判断，上游怎么说就怎么回。
+func TestChatCompletions_DoesNotJudgeWhatItForwards(t *testing.T) {
+	f := newFakeOllama(t)
+	h := newProxyServer(t, f).Handler()
+	bodies := []string{
+		// 参数拼错了名字，或者类型不对
+		`{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"}],"temperautre":1,"temperature":"hot"}`,
+		// 要求必须调用工具，或者指定调哪一个
+		`{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f"}}],"tool_choice":{"type":"function","function":{"name":"f"}}}`,
+		// 工具结果没有对应的调用
+		`{"model":"qwen2.5:7b","messages":[{"role":"user","content":"hi"},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`,
+		// 带图片的消息，和模型思考的内容
+		`{"model":"qwen2.5:7b","messages":[{"role":"user","content":[{"type":"text","text":"看图"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},{"role":"assistant","content":null,"reasoning_content":"想一想","tool_calls":[{"id":"call_a","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
+	}
+	for i, body := range bodies {
+		rec := postChat(t, h, body)
+
+		if rec.Code != http.StatusOK {
+			t.Errorf("第 %d 个请求：应由上游判断，网关照常转发并原样交回应答，实际 %d %s", i+1, rec.Code, rec.Body)
+			continue
+		}
+		var got, want any
+		_ = json.Unmarshal([]byte(f.rawRequest()), &got)
+		_ = json.Unmarshal([]byte(body), &want)
+		if !sameValue(got, want) {
+			t.Errorf("第 %d 个请求：上游收到的应和调用方给的一样，实际 %s", i+1, f.rawRequest())
+		}
+	}
+
+	// 上游认为请求不合法：照上游说的回，说明里带上上游的原话
+	rec := postChat(t, h, `{"model":"rejected","messages":[{"role":"user","content":"hi"}],"temperature":"hot"}`)
+	var got chatError
+	decodeJSON(t, rec, &got)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(got.Error.Message, "上游拒绝了请求: invalid prompt") {
+		t.Errorf("上游拒绝请求时应返回 400 并说明原因，实际 %d %s", rec.Code, rec.Body)
 	}
 }
 
@@ -279,52 +321,21 @@ func TestChatCompletions_Stream(t *testing.T) {
 	if cc := rec.Header().Get("Cache-Control"); cc != "no-cache" {
 		t.Errorf("Cache-Control = %q，期望 no-cache", cc)
 	}
+	if got := rec.Header().Get("X-Accel-Buffering"); got != "no" {
+		t.Errorf("X-Accel-Buffering = %q，期望 no", got)
+	}
 	if f.request()["stream"] != true {
 		t.Error("流式请求应要求上游也流式返回")
 	}
-
-	got := sseData(t, rec)
-	if len(got) != 5 {
-		t.Fatalf("流里应有 5 条数据，实际 %d 条:\n%s", len(got), rec.Body)
-	}
-	if !strings.Contains(got[0], `"delta":{"role":"assistant","content":"","refusal":null}`) {
-		t.Errorf("第一条应带着角色: %s", got[0])
-	}
-	for i, text := range []string{"你好", "！"} {
-		if !strings.Contains(got[i+1], `"content":"`+text+`"`) || strings.Contains(got[i+1], `"role"`) {
-			t.Errorf("第 %d 条应是只带文本 %q 的分片: %s", i+2, text, got[i+1])
-		}
-	}
-	if !strings.Contains(got[3], `"finish_reason":"stop"`) {
-		t.Errorf("倒数第二条应带结束原因: %s", got[3])
-	}
-	for _, line := range got[:4] {
-		if !strings.Contains(line, `"object":"chat.completion.chunk"`) {
-			t.Errorf("每条分片都应标明类型: %s", line)
-		}
-	}
-	if got[4] != "[DONE]" {
-		t.Errorf("最后一条应是结束标记，实际 %q", got[4])
-	}
-}
-
-func TestChatCompletions_StreamWithUsage(t *testing.T) {
-	f := newFakeOllama(t)
-	h := newProxyServer(t, f).Handler()
-
-	rec := postChat(t, h, `{"model":"qwen2.5:7b","messages":[{"role":"user","content":"你好"}],"stream":true,"stream_options":{"include_usage":true}}`)
-
-	got := sseData(t, rec)
-	if len(got) != 6 {
-		t.Fatalf("流里应有 6 条数据（含用量），实际 %d 条", len(got))
-	}
-	if !strings.Contains(got[4], `"choices":[]`) || !strings.Contains(got[4], `"usage":{"prompt_tokens":8,"completion_tokens":6,"total_tokens":14}`) {
-		t.Errorf("结束之前应有一条只带用量的分片: %s", got[4])
+	// 上游的流原样交回：每一行、行间的空行、结束标记都照旧
+	if rec.Body.String() != strings.Join(streamLines, "\n")+"\n" {
+		t.Errorf("流式应答应原样交回:\n实际 %q\n期望 %q", rec.Body.String(), strings.Join(streamLines, "\n")+"\n")
 	}
 }
 
 func TestChatCompletions_BadRequests(t *testing.T) {
-	h := newProxyServer(t, newFakeOllama(t)).Handler()
+	f := newFakeOllama(t)
+	h := newProxyServer(t, f).Handler()
 	tests := []struct {
 		name   string
 		body   string
@@ -334,11 +345,12 @@ func TestChatCompletions_BadRequests(t *testing.T) {
 	}{
 		{"不是 JSON", `{model: m}`, "invalid_json", "", "不是合法的 JSON"},
 		{"请求体是空的", ``, "invalid_json", "", "不是合法的 JSON"},
+		{"不是对象", `["m"]`, "invalid_json", "", "必须是一个 JSON 对象"},
 		{"缺 model", `{"messages":[{"role":"user","content":"hi"}]}`, "", "model", "必须提供 model"},
-		{"参数拼错", `{"model":"m","messages":[{"role":"user","content":"hi"}],"temperautre":1}`, "", "temperautre", "无法识别的参数"},
-		{"要求必须调用工具", `{"model":"m","messages":[{"role":"user","content":"hi"}],"tool_choice":"required"}`, "unsupported", "tool_choice", "暂不支持 tool_choice 为 required"},
-		{"工具结果没有对应的调用", `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"tool","content":"结果","tool_call_id":"call_1"}]}`, "", "messages[1]", "必须紧跟在带 tool_calls 的 assistant 消息后面"},
-		{"带图片", `{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"x"}}]}]}`, "unsupported", "messages[0].content", "暂不支持 image_url"},
+		{"缺 messages", `{"model":"m"}`, "", "messages", "必须提供 messages"},
+		{"消息没有 role", `{"model":"m","messages":[{"content":"hi"}]}`, "", "messages[0].role", "消息必须有 role"},
+		{"content 是数字", `{"model":"m","messages":[{"role":"user","content":42}]}`, "", "messages[0].content", "content 必须是字符串"},
+		{"stream 的类型不对", `{"model":"m","messages":[{"role":"user","content":"hi"}],"stream":"yes"}`, "", "stream", "类型不对"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -370,6 +382,10 @@ func TestChatCompletions_BadRequests(t *testing.T) {
 			}
 		})
 	}
+	// 请求本身的问题在上游之前就拦下：没有发给上游
+	if f.request() != nil {
+		t.Errorf("有问题的请求不应发给上游，实际上游收到: %v", f.request())
+	}
 }
 
 func TestChatCompletions_TooLarge(t *testing.T) {
@@ -388,16 +404,21 @@ func TestChatCompletions_UpstreamErrors(t *testing.T) {
 	tests := []struct {
 		name   string
 		model  string
+		stream bool
 		status int
 		code   string
 		inText string
 	}{
-		{"模型不存在", "missing", http.StatusNotFound, "model_not_found", "model 'missing' not found"},
-		{"上游认为请求不合法", "rejected", http.StatusBadRequest, "", "invalid prompt"},
+		{"模型不存在", "missing", false, http.StatusNotFound, "model_not_found", "model 'missing' not found"},
+		{"上游认为请求不合法", "rejected", false, http.StatusBadRequest, "", "上游拒绝了请求: invalid prompt"},
+		// 状态码是 200，内容却不是一个应答：按应答格式不对处理
+		{"应答不是 JSON", "html", false, http.StatusBadGateway, "upstream_bad_response", "不是一个 JSON 对象"},
+		{"流式请求，上游却没有按事件流应答", "html", true, http.StatusBadGateway, "upstream_bad_response", "没有按事件流应答"},
+		{"应答里是一条错误", "error-in-stream", true, http.StatusBadGateway, "upstream_error", "在应答里返回了错误: 模型加载失败"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rec := postChat(t, h, `{"model":"`+tt.model+`","messages":[{"role":"user","content":"hi"}]}`)
+			rec := postChat(t, h, withStream(`{"model":"`+tt.model+`","messages":[{"role":"user","content":"hi"}]`, tt.stream))
 
 			if rec.Code != tt.status {
 				t.Fatalf("状态码 = %d，期望 %d；响应: %s", rec.Code, tt.status, rec.Body)
@@ -411,6 +432,11 @@ func TestChatCompletions_UpstreamErrors(t *testing.T) {
 			}
 		})
 	}
+}
+
+// withStream 在一份请求体的最后加上 stream 字段。
+func withStream(body string, stream bool) string {
+	return strings.TrimSuffix(body, "}") + `,"stream":` + strconv.FormatBool(stream) + `}`
 }
 
 func TestChatCompletions_UpstreamUnreachable(t *testing.T) {
@@ -442,6 +468,21 @@ func TestChatCompletions_StreamErrorBeforeStart(t *testing.T) {
 	}
 }
 
+// 上游的流第一行就是一条错误：什么都没交出去，调用方拿到的同样是一个带正常状态码的 JSON 错误。
+func TestChatCompletions_StreamErrorOnFirstLine(t *testing.T) {
+	h := newProxyServer(t, newFakeOllama(t)).Handler()
+
+	rec := postChat(t, h, `{"model":"error-in-stream","messages":[{"role":"user","content":"hi"}],"stream":true}`)
+
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"code":"upstream_error"`) ||
+		!strings.Contains(rec.Body.String(), "模型加载失败") {
+		t.Errorf("应返回 502 upstream_error 并带上上游的说明，实际 %d %s", rec.Code, rec.Body)
+	}
+	if strings.HasPrefix(rec.Header().Get("Content-Type"), "text/event-stream") || rec.Flushed {
+		t.Errorf("流不应开始: Content-Type=%q flushed=%v", rec.Header().Get("Content-Type"), rec.Flushed)
+	}
+}
+
 // 上游的流中途断了：已经发出去的文本收不回来，只能在流里告诉调用方出错了。
 func TestChatCompletions_StreamBreaks(t *testing.T) {
 	h := newProxyServer(t, newFakeOllama(t)).Handler()
@@ -456,9 +497,46 @@ func TestChatCompletions_StreamBreaks(t *testing.T) {
 	if !strings.Contains(last, `"error":{`) || !strings.Contains(last, "断了") || last == "[DONE]" {
 		t.Errorf("最后一条应是错误而不是结束标记，实际: %s", last)
 	}
+	if !strings.HasPrefix(rec.Body.String(), streamLines[0]+"\n") {
+		t.Errorf("断掉之前交出去的内容应原样到达调用方，实际: %q", rec.Body.String())
+	}
 	if strings.Contains(rec.Body.String(), "[DONE]") {
 		t.Error("出错的流不应写结束标记")
 	}
+}
+
+// 模型名是路由名时，应答里的模型名换回调用方请求的名字：非流式和流式（每一行分片）都换，其余的一个字节都不动。
+func TestChatCompletions_RouteAlias(t *testing.T) {
+	f := newFakeOllama(t)
+	h := newProxyServer(t, f).Handler()
+	added := postJSON(t, h, routesPath, `{"name":"chat","targets":[{"upstream":"fake","model":"qwen2.5:7b","weight":1}]}`, nil)
+	if added.Code != http.StatusOK {
+		t.Fatalf("添加路由: %d %s", added.Code, added.Body)
+	}
+	messages := `"messages":[{"role":"user","content":"hi"}]`
+
+	t.Run("非流式", func(t *testing.T) {
+		rec := postChat(t, h, `{"model":"chat",`+messages+`}`)
+
+		want := strings.Replace(completionReply, `"model":"qwen2.5:7b"`, `"model":"chat"`, 1)
+		if rec.Code != http.StatusOK || rec.Body.String() != want {
+			t.Errorf("只有模型名应换回路由名，实际 %d:\n实际 %s\n期望 %s", rec.Code, rec.Body, want)
+		}
+		if got := rec.Header().Get(modelHeader); got != "qwen2.5:7b" {
+			t.Errorf("%s = %q，期望 qwen2.5:7b（上游那边的名字）", modelHeader, got)
+		}
+	})
+	t.Run("流式", func(t *testing.T) {
+		rec := postChat(t, h, `{"model":"chat","stream":true,`+messages+`}`)
+
+		var want []string
+		for _, line := range streamLines {
+			want = append(want, strings.Replace(line, `"model":"qwen2.5:7b"`, `"model":"chat"`, 1))
+		}
+		if rec.Code != http.StatusOK || rec.Body.String() != strings.Join(want, "\n")+"\n" {
+			t.Errorf("每一行分片里的模型名都应换回路由名，实际 %d:\n实际 %q\n期望 %q", rec.Code, rec.Body.String(), strings.Join(want, "\n")+"\n")
+		}
+	})
 }
 
 func TestChatCompletions_NoUpstream(t *testing.T) {

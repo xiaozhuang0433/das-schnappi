@@ -247,7 +247,7 @@ func TestCall_TranslatesUpstreamErrors(t *testing.T) {
 		{"响应格式不对", &upstream.Error{Kind: upstream.ErrBadResponse, Message: "x"}, 502, "upstream_bad_response", "", "上游 gpu 的响应不是预期的格式"},
 		{"上游认为请求不合法", &upstream.Error{Kind: upstream.ErrUpstream, Status: 400, UpstreamMessage: "invalid prompt"}, 400, "", "", "上游拒绝了请求: invalid prompt"},
 		{"上游找不到模型", &upstream.Error{Kind: upstream.ErrUpstream, Status: 404, UpstreamMessage: "model 'qwen2.5:7b' not found"}, 404, "model_not_found", "model", "上游 gpu 找不到模型 qwen2.5:7b: model 'qwen2.5:7b' not found"},
-		{"上游在应答中途报错", &upstream.Error{Kind: upstream.ErrUpstream, UpstreamMessage: "模型加载失败"}, 502, "upstream_error", "", "上游 gpu 在应答中途返回了错误: 模型加载失败"},
+		{"上游在应答里报错", &upstream.Error{Kind: upstream.ErrUpstream, UpstreamMessage: "模型加载失败"}, 502, "upstream_error", "", "上游 gpu 在应答里返回了错误: 模型加载失败"},
 		{"上游不让访问", &upstream.Error{Kind: upstream.ErrUpstream, Status: 403}, 502, "upstream_forbidden", "", "拒绝"},
 		{"上游内部错误", &upstream.Error{Kind: upstream.ErrUpstream, Status: 500, UpstreamMessage: "boom"}, 502, "upstream_error", "", "上游 gpu 出错（HTTP 500）: boom"},
 		{"网关内部的错误", errors.New("数据库密码是 123456"), 500, "internal_error", "", "网关内部错误"},
@@ -278,7 +278,7 @@ func TestCall_PassesThroughCallerErrors(t *testing.T) {
 
 	// 适配器在调用 emit 时拿到的错误（调用方断开了）也应原样返回，不能被当成上游或网关的错误
 	stop := errors.New("调用方已经断开")
-	err := (&Call{provider: &fakeChatProvider{}}).Chat(context.Background(), &llm.ChatRequest{}, func(llm.StreamEvent) error {
+	err := (&Call{provider: &fakeChatProvider{}}).Chat(context.Background(), &llm.ChatRequest{}, func([]byte) error {
 		return stop
 	})
 	if !errors.Is(err, stop) {
@@ -289,11 +289,11 @@ func TestCall_PassesThroughCallerErrors(t *testing.T) {
 // fakeChatProvider 是一个假的对话适配器：有预设的错误就返回它，否则调用一次 emit。
 type fakeChatProvider struct{ err error }
 
-func (f *fakeChatProvider) Chat(_ context.Context, _ upstream.Upstream, _ *llm.ChatRequest, emit func(llm.StreamEvent) error) error {
+func (f *fakeChatProvider) Chat(_ context.Context, _ upstream.Upstream, _ *llm.ChatRequest, emit func([]byte) error) error {
 	if f.err != nil {
 		return f.err
 	}
-	return emit(llm.StreamEvent{Delta: "片段"})
+	return emit([]byte("片段"))
 }
 
 // Prepare 记下一条转换记录：发给了谁、认成了哪个家族、转换前后的角色序列、命中了哪些规则。不记消息内容。

@@ -4,58 +4,93 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 )
 
 const embedPath = "/v1/embeddings"
 
-// embedModelReply 是假 Ollama 的向量接口，应答的写法照 Ollama 官方文档里的例子。按模型名区分：
-//   - embed:1b：每条输入回一条向量 [这是第几条, 1, 2, …]，要求了维数（dimensions）就按它截短
-//   - wide:1b：不管要求什么都回八维的向量。旧版本的 Ollama 不认识 dimensions 时就是这个样子
+// embedModelReply 是假上游的向量接口，请求和应答都是 OpenAI 的写法（Ollama 的 OpenAI 兼容接口也是这个写法）。按模型名区分：
+//   - embed:1b：每条输入回一条向量 [这是第几条, 1, 2, …]，要求了维数（dimensions）就照办，要求 base64 也照办
+//   - wide:1b：不管要求什么维数都回八维的向量
 //   - no-embed:1b：这个模型不支持向量，一律报错
 //   - missing：不存在
 //
-// 有输入超过 20 个字时报错：网关要求不截断（truncate 为 false），超长了上游就拒绝。
+// 输入超过 20 个字时：请求里写了 truncate 为 false 就报错，否则悄悄截断、照常应答（真实的 Ollama 也是这样）。
 func embedModelReply(w http.ResponseWriter, req map[string]any) {
 	model, _ := req["model"].(string)
-	inputs, _ := req["input"].([]any)
 	switch model {
 	case "no-embed:1b":
-		embedError(w, http.StatusBadRequest, "model 'no-embed:1b' does not support embeddings")
+		embedError(w, http.StatusNotImplemented, "This server does not support embeddings. Start it with `--embeddings`")
 		return
 	case "missing":
 		embedError(w, http.StatusNotFound, "model 'missing' not found")
 		return
 	}
+	inputs, _ := req["input"].([]any)
+	if text, ok := req["input"].(string); ok {
+		inputs = []any{text}
+	}
 
-	dim := 3.0
+	dim := 3
 	if model == "wide:1b" {
 		dim = 8
 	} else if d, ok := req["dimensions"].(float64); ok {
-		dim = d
-	}
-	vectors := make([][]float64, 0, len(inputs))
-	for i, item := range inputs {
-		if text, _ := item.(string); len([]rune(text)) > 20 {
-			embedError(w, http.StatusBadRequest, "input length exceeds context length")
+		if d < 1 {
+			embedError(w, http.StatusBadRequest, "dimensions must be at least 1")
 			return
 		}
-		vector := make([]float64, int(dim))
+		dim = int(d)
+	}
+	// truncate 为 false 表示调用方要求不截断（没有写时默认截断）
+	truncate, wroteTruncate := req["truncate"].(bool)
+	noTruncate := wroteTruncate && !truncate
+	base64Format, _ := req["encoding_format"].(string)
+	vectors := make([]string, 0, len(inputs))
+	for i, item := range inputs {
+		if text, _ := item.(string); len([]rune(text)) > 20 && noTruncate {
+			embedError(w, http.StatusBadRequest, "the input length exceeds the context length")
+			return
+		}
+		vector := make([]float64, dim)
 		vector[0] = float64(i)
 		for j := 1; j < len(vector); j++ {
 			vector[j] = float64(j)
 		}
-		vectors = append(vectors, vector)
+		vectors = append(vectors, `{"object":"embedding","index":`+strconv.Itoa(i)+`,"embedding":`+encodeVector(vector, base64Format)+`}`)
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"model": model, "embeddings": vectors, "prompt_eval_count": len(inputs) * 3})
+	w.Header().Set("Content-Type", "application/json")
+	fmt.Fprintf(w, `{"object":"list","data":[%s],"model":%q,"usage":{"prompt_tokens":%d,"total_tokens":%d}}`,
+		strings.Join(vectors, ","), model, len(inputs)*3, len(inputs)*3)
 }
 
+// encodeVector 把一条向量写成 JSON：默认是数组，format 为 base64 时是小端 float32 的 base64。
+func encodeVector(vector []float64, format string) string {
+	if format == "base64" {
+		raw := make([]byte, 4*len(vector))
+		for i, v := range vector {
+			binary.LittleEndian.PutUint32(raw[4*i:], math.Float32bits(float32(v)))
+		}
+		out, _ := json.Marshal(base64.StdEncoding.EncodeToString(raw))
+		return string(out)
+	}
+	numbers := make([]string, len(vector))
+	for i, v := range vector {
+		numbers[i] = strconv.FormatFloat(v, 'g', -1, 64)
+	}
+	return "[" + strings.Join(numbers, ",") + "]"
+}
+
+// embedError 按 OpenAI 的格式写一个出错的状态码。
 func embedError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	fmt.Fprintf(w, `{"error":{"message":%q,"type":"api_error","param":null,"code":null}}`, message)
 }
 
 // postEmbed 发一个向量请求并返回响应。
@@ -64,27 +99,11 @@ func postEmbed(t *testing.T, h http.Handler, body string) *httptest.ResponseReco
 	return send(t, h, http.MethodPost, embedPath, body, map[string]string{"Content-Type": "application/json"})
 }
 
-// embeddingList 是向量接口应答里需要检查的字段。
-type embeddingList struct {
-	Object string `json:"object"`
-	Data   []struct {
-		Object    string          `json:"object"`
-		Embedding json.RawMessage `json:"embedding"`
-		Index     int             `json:"index"`
-	} `json:"data"`
-	Model string `json:"model"`
-	Usage struct {
-		PromptTokens     int  `json:"prompt_tokens"`
-		CompletionTokens *int `json:"completion_tokens"`
-		TotalTokens      int  `json:"total_tokens"`
-	} `json:"usage"`
-}
-
 func TestEmbeddings_Float(t *testing.T) {
 	f := newFakeOllama(t)
 	h := newProxyServer(t, f).Handler()
 
-	rec := postEmbed(t, h, `{"model":"embed:1b","input":["你好","再见"]}`)
+	rec := postEmbed(t, h, `{"model":"embed:1b","input":["你好", "再见"]}`)
 
 	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d，期望 200；响应: %s", rec.Code, rec.Body)
@@ -92,16 +111,10 @@ func TestEmbeddings_Float(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
 		t.Errorf("Content-Type = %q，期望 application/json", ct)
 	}
-	// 字段的先后和取值都照 OpenAI 的写法：向量是数组，index 说明它是第几条输入，用量里没有 completion_tokens
-	want := `{"object":"list","data":[{"object":"embedding","embedding":[0,1,2],"index":0},` +
-		`{"object":"embedding","embedding":[1,1,2],"index":1}],"model":"embed:1b","usage":{"prompt_tokens":6,"total_tokens":6}}`
-	if strings.TrimSpace(rec.Body.String()) != want {
+	// 上游的应答原样交回
+	want := `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0,1,2]},{"object":"embedding","index":1,"embedding":[1,1,2]}],"model":"embed:1b","usage":{"prompt_tokens":6,"total_tokens":6}}`
+	if rec.Body.String() != want {
 		t.Errorf("响应不符合预期:\n实际 %s\n期望 %s", rec.Body, want)
-	}
-	var got embeddingList
-	decodeJSON(t, rec, &got)
-	if got.Usage.CompletionTokens != nil {
-		t.Errorf("向量的用量里不应有 completion_tokens，实际 %d", *got.Usage.CompletionTokens)
 	}
 
 	// 调用方能看到请求交给了谁；向量请求没有结构转换，所以没有转换规则的头
@@ -115,97 +128,79 @@ func TestEmbeddings_Float(t *testing.T) {
 		t.Errorf("向量请求不应设置 %s，实际 %q", transformHeader, got)
 	}
 
-	// 上游收到的是 Ollama 的写法：一批输入放在一起，不悄悄截断，没有要求维数时不传 dimensions
-	req := f.request()
-	if input, _ := req["input"].([]any); len(input) != 2 || input[0] != "你好" || input[1] != "再见" {
-		t.Errorf("上游收到的 input 不符合预期: %v", req["input"])
-	}
-	if req["model"] != "embed:1b" || req["truncate"] != false {
-		t.Errorf("上游收到的模型名或 truncate 不符合预期: %v", req)
-	}
-	for _, key := range []string{"dimensions", "tools", "encoding_format"} {
-		if _, has := req[key]; has {
-			t.Errorf("上游不应收到 %s，实际 %v", key, req[key])
-		}
+	// 上游收到的就是调用方给的：网关不加 dimensions、truncate 这些，也不改 input 的写法
+	if got := f.rawRequest(); got != `{"input":["你好", "再见"],"model":"embed:1b"}` {
+		t.Errorf("上游收到的请求不符合预期:\n实际 %s", got)
 	}
 }
 
+// input 是一段文字时也照原样带过去，不包成数组。
 func TestEmbeddings_SingleString(t *testing.T) {
 	f := newFakeOllama(t)
 	h := newProxyServer(t, f).Handler()
 
 	rec := postEmbed(t, h, `{"model":"embed:1b","input":"你好"}`)
 
-	var got embeddingList
-	decodeJSON(t, rec, &got)
-	if rec.Code != http.StatusOK || len(got.Data) != 1 || got.Data[0].Index != 0 || string(got.Data[0].Embedding) != "[0,1,2]" {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"data":[{"object":"embedding","index":0,"embedding":[0,1,2]}]`) {
 		t.Errorf("一条输入应回一条向量，实际 %d %s", rec.Code, rec.Body)
 	}
-	if input, _ := f.request()["input"].([]any); len(input) != 1 {
-		t.Errorf("上游应收到一个元素的数组，实际 %v", f.request()["input"])
+	if got := f.rawRequest(); got != `{"input":"你好","model":"embed:1b"}` {
+		t.Errorf("上游收到的 input 应和调用方给的一样，实际 %s", got)
 	}
 }
 
-func TestEmbeddings_Base64(t *testing.T) {
+// encoding_format、dimensions、网关不认识的参数：原样带给上游，上游怎么应答就怎么交回。
+func TestEmbeddings_ForwardsOtherFields(t *testing.T) {
 	f := newFakeOllama(t)
 	h := newProxyServer(t, f).Handler()
 
-	rec := postEmbed(t, h, `{"model":"embed:1b","input":["你好"],"encoding_format":"base64"}`)
+	rec := postEmbed(t, h, `{"model":"embed:1b","input":["你好"],"encoding_format": "base64","dimensions":2,"user":"u-1","some_future_param":[1, 2]}`)
 
-	var got embeddingList
-	decodeJSON(t, rec, &got)
-	if rec.Code != http.StatusOK || len(got.Data) != 1 {
+	if rec.Code != http.StatusOK {
 		t.Fatalf("状态码 = %d；响应: %s", rec.Code, rec.Body)
 	}
-	// 向量是一个 base64 字符串，不是数组
-	var text string
-	if err := json.Unmarshal(got.Data[0].Embedding, &text); err != nil {
-		t.Fatalf("base64 时向量应是字符串，实际 %s", got.Data[0].Embedding)
+	if want := `{"dimensions":2,"encoding_format":"base64","input":["你好"],"model":"embed:1b","some_future_param":[1, 2],"user":"u-1"}`; f.rawRequest() != want {
+		t.Errorf("上游收到的请求不符合预期:\n实际 %s\n期望 %s", f.rawRequest(), want)
 	}
-	// 解开是 [0, 1, 2]，每个数按小端的 float32 排
-	raw, err := base64.StdEncoding.DecodeString(text)
-	if err != nil || len(raw) != 12 {
-		t.Fatalf("解不开 base64（%v），或者长度不对: %d 字节", err, len(raw))
-	}
-	for i, want := range []float32{0, 1, 2} {
-		if v := math.Float32frombits(binary.LittleEndian.Uint32(raw[i*4:])); v != want {
-			t.Errorf("第 %d 个数 = %v，期望 %v", i+1, v, want)
-		}
-	}
-	// encoding_format 是给调用方看的，不带给上游
-	if _, has := f.request()["encoding_format"]; has {
-		t.Error("上游不应收到 encoding_format")
+	// 向量是 base64 的字符串（两个 float32：0 和 1，小端），原样交回
+	if !strings.Contains(rec.Body.String(), `"embedding":"AAAAAAAAgD8="`) {
+		t.Errorf("应答应原样交回，实际 %s", rec.Body)
 	}
 }
 
-func TestEmbeddings_Dimensions(t *testing.T) {
-	f := newFakeOllama(t)
-	h := newProxyServer(t, f).Handler()
+// 上游没有按要求的维数返回：网关不核对，原样交回。
+func TestEmbeddings_DoesNotJudgeReply(t *testing.T) {
+	rec := postEmbed(t, newProxyServer(t, newFakeOllama(t)).Handler(), `{"model":"wide:1b","input":["你好"],"dimensions":2}`)
 
-	t.Run("上游照办", func(t *testing.T) {
-		rec := postEmbed(t, h, `{"model":"embed:1b","input":["你好","再见"],"dimensions":2}`)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"embedding":[0,1,2,3,4,5,6,7]`) {
+		t.Errorf("上游回了八维就交回八维，实际 %d %s", rec.Code, rec.Body)
+	}
+}
 
-		var got embeddingList
+// 输入超长：截不截断由上游决定，网关不替调用方要求不截断。
+func TestEmbeddings_LongInput(t *testing.T) {
+	h := newProxyServer(t, newFakeOllama(t)).Handler()
+	long := strings.Repeat("长", 30)
+
+	t.Run("默认悄悄截断，照常应答", func(t *testing.T) {
+		rec := postEmbed(t, h, `{"model":"embed:1b","input":["`+long+`"]}`)
+
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"embedding":[0,1,2]`) {
+			t.Errorf("上游照常应答时就原样交回，实际 %d %s", rec.Code, rec.Body)
+		}
+	})
+	t.Run("调用方要求不截断，上游拒绝", func(t *testing.T) {
+		rec := postEmbed(t, h, `{"model":"embed:1b","input":["`+long+`"],"truncate":false}`)
+
+		var got chatError
 		decodeJSON(t, rec, &got)
-		if rec.Code != http.StatusOK || len(got.Data) != 2 || string(got.Data[0].Embedding) != "[0,1]" || string(got.Data[1].Embedding) != "[1,1]" {
-			t.Errorf("向量应按要求的维数截短，实际 %d %s", rec.Code, rec.Body)
-		}
-		if f.request()["dimensions"] != float64(2) {
-			t.Errorf("上游应收到的 dimensions = %v", f.request()["dimensions"])
-		}
-	})
-
-	t.Run("上游没有照办时报错，不把没截短的向量交出去", func(t *testing.T) {
-		rec := postEmbed(t, h, `{"model":"wide:1b","input":["你好"],"dimensions":2}`)
-
-		if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), `"code":"upstream_bad_response"`) ||
-			!strings.Contains(rec.Body.String(), "要求 2 维的向量，上游返回了 8 维") {
-			t.Errorf("上游没有按要求的维数返回时应返回 502 并说明原因，实际 %d %s", rec.Code, rec.Body)
+		if rec.Code != http.StatusBadRequest || !strings.Contains(got.Error.Message, "上游拒绝了请求: the input length exceeds the context length") {
+			t.Errorf("应返回 400 并带上上游的说明，实际 %d %s", rec.Code, rec.Body)
 		}
 	})
 }
 
-// 模型名是路由名时交给路由的目标；应答里写回的是路由名。
+// 模型名是路由名时交给路由的目标；应答里的模型名换回路由名，其余的原样。
 func TestEmbeddings_RouteAlias(t *testing.T) {
 	f := newFakeOllama(t)
 	h := newProxyServer(t, f).Handler()
@@ -218,10 +213,9 @@ func TestEmbeddings_RouteAlias(t *testing.T) {
 
 	rec := postEmbed(t, h, `{"model":"vec","input":["你好"]}`)
 
-	var got embeddingList
-	decodeJSON(t, rec, &got)
-	if rec.Code != http.StatusOK || got.Model != "vec" || len(got.Data) != 1 {
-		t.Fatalf("经路由的向量请求不符合预期: %d %s", rec.Code, rec.Body)
+	want := `{"object":"list","data":[{"object":"embedding","index":0,"embedding":[0,1,2]}],"model":"vec","usage":{"prompt_tokens":3,"total_tokens":3}}`
+	if rec.Code != http.StatusOK || rec.Body.String() != want {
+		t.Fatalf("经路由的向量请求不符合预期: %d\n实际 %s\n期望 %s", rec.Code, rec.Body, want)
 	}
 	if got := rec.Header().Get(modelHeader); got != "embed:1b" {
 		t.Errorf("%s = %q，期望 embed:1b", modelHeader, got)
@@ -240,8 +234,7 @@ func TestEmbeddings_UpstreamErrors(t *testing.T) {
 		code   string
 		inText string
 	}{
-		{"模型不支持向量", `{"model":"no-embed:1b","input":["你好"]}`, http.StatusBadRequest, "", "does not support embeddings"},
-		{"输入超出了上下文长度", `{"model":"embed:1b","input":["` + strings.Repeat("长", 30) + `"]}`, http.StatusBadRequest, "", "input length exceeds context length"},
+		{"模型不支持向量", `{"model":"no-embed:1b","input":["你好"]}`, http.StatusBadGateway, "upstream_error", "does not support embeddings"},
 		{"模型不存在", `{"model":"missing","input":["你好"]}`, http.StatusNotFound, "model_not_found", "找不到模型"},
 	}
 	for _, tt := range tests {
@@ -291,9 +284,6 @@ func TestEmbeddings_BadRequests(t *testing.T) {
 		{"缺 model", `{"input":"你好"}`, "", "model", "必须提供 model"},
 		{"缺 input", `{"model":"embed:1b"}`, "", "input", "必须提供 input"},
 		{"input 是空数组", `{"model":"embed:1b","input":[]}`, "", "input", "不能是空数组"},
-		{"input 是 token 数组", `{"model":"embed:1b","input":[1212,318]}`, "unsupported", "input", "token 数组"},
-		{"dimensions 是 0", `{"model":"embed:1b","input":"你好","dimensions":0}`, "", "dimensions", "不小于 1"},
-		{"参数拼错", `{"model":"embed:1b","input":"你好","dims":2}`, "", "dims", "无法识别的参数"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -307,7 +297,7 @@ func TestEmbeddings_BadRequests(t *testing.T) {
 			if (got.Error.Param == nil) != (tt.param == "") || (tt.param != "" && *got.Error.Param != tt.param) {
 				t.Errorf("param 不符合预期: %s", rec.Body)
 			}
-			if (got.Error.Code == nil) != (tt.code == "") || (tt.code != "" && *got.Error.Code != tt.code) {
+			if (got.Error.Code == nil) != (tt.code == "") {
 				t.Errorf("code 不符合预期: %s", rec.Body)
 			}
 		})
@@ -315,6 +305,29 @@ func TestEmbeddings_BadRequests(t *testing.T) {
 	// 请求本身的问题在上游之前就拦下：没有发给上游
 	if f.request() != nil {
 		t.Errorf("有问题的请求不应发给上游，实际上游收到: %v", f.request())
+	}
+}
+
+// input 是 token 数组、维数写得不合理、带着网关不认识的参数：都交给上游判断。
+func TestEmbeddings_DoesNotJudgeWhatItForwards(t *testing.T) {
+	f := newFakeOllama(t)
+	h := newProxyServer(t, f).Handler()
+
+	rec := postEmbed(t, h, `{"model":"embed:1b","input":[1212,318],"dimensions":4,"dims":2}`)
+
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"embedding":[0,1,2,3]`) {
+		t.Fatalf("应交给上游、照上游的应答交回，实际 %d %s", rec.Code, rec.Body)
+	}
+	if got := f.rawRequest(); got != `{"dimensions":4,"dims":2,"input":[1212,318],"model":"embed:1b"}` {
+		t.Errorf("上游收到的请求应和调用方给的一样，实际 %s", got)
+	}
+
+	// 维数写得不合理：上游自己报错，照上游说的回
+	var got chatError
+	rec = postEmbed(t, h, `{"model":"embed:1b","input":"你好","dimensions":0}`)
+	decodeJSON(t, rec, &got)
+	if rec.Code != http.StatusBadRequest || !strings.Contains(got.Error.Message, "上游拒绝了请求: dimensions must be at least 1") {
+		t.Errorf("应返回 400 并带上上游的说明，实际 %d %s", rec.Code, rec.Body)
 	}
 }
 

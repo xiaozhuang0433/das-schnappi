@@ -1,6 +1,7 @@
 package transform
 
 import (
+	"slices"
 	"strconv"
 	"strings"
 
@@ -74,7 +75,16 @@ var SystemFirst = Rule{
 		if len(system) == 0 || (len(system) == 1 && req.Messages[0].Role == llm.RoleSystem) {
 			return nil
 		}
-		merged := llm.Message{Role: llm.RoleSystem}
+		// 有网关不解释的内容（图片这类）时合并不了：只把位置挪到最前面，各条原样保留
+		for _, m := range system {
+			if m.Opaque {
+				req.Messages = append(slices.Clone(system), rest...)
+				return []Change{{Rule: RuleSystemFirst, Detail: strconv.Itoa(len(system)) + " 条 system 消息挪到了对话最前面"}}
+			}
+		}
+		// 以排在最前的那条为底：它别的字段照旧，只把内容并进来
+		merged := system[0]
+		merged.Content = ""
 		for _, m := range system {
 			merged.Content = joinContent(merged.Content, m.Content)
 		}
@@ -90,14 +100,15 @@ var SystemFirst = Rule{
 // 连续两条同角色的消息会让模板报错。合并之后角色交替，内容一条不少。
 // 对模板接受连续同角色消息的模型（Qwen、Llama 3 等）不做这项合并：它们本来就按原样处理，不必改动请求。
 //
-// 工具结果（role 为 tool）和带工具调用的消息不参与合并：模型发起的每一次调用和它的结果是一一对应的，
-// 并成一条就对不上了。一轮里有好几个工具结果时，它们仍然连续排着。
+// 有几类消息不参与合并，原样保留：工具结果（role 为 tool）和带工具调用的消息——模型发起的每一次调用和它的结果
+// 是一一对应的，并成一条就对不上了，一轮里有好几个工具结果时它们仍然连续排着；带图片这类网关不解释的内容的消息——
+// 合并只能并文字，并了就会把别的内容弄丢；网关不认识的角色——不知道并了之后上游怎么理解。
 var MergeSameRole = Rule{
 	ID:          RuleMergeSameRole,
 	Title:       "连续同角色消息合并",
-	Description: "把相邻的同角色消息合并成一条，内容之间空一行。工具结果（role 为 tool）和带工具调用的消息不参与合并。",
+	Description: "把相邻的同角色消息合并成一条，内容之间空一行。工具结果、带工具调用的消息和带图片这类内容的消息不参与合并。",
 	Why: "Llama 2、Gemma、Mistral 的对话模板要求 user 和 assistant 严格交替，连续两条同角色的消息会让模板报错。合并之后角色交替，内容一条不少。" +
-		"工具调用和它的结果一一对应，合并就对不上了，所以这类消息原样保留。",
+		"工具调用和它的结果一一对应，合并就对不上了；带图片的消息合并只能并文字。所以这类消息原样保留。",
 	Families: []string{"llama2", "gemma", "mistral"},
 	Apply: func(_ Context, req *llm.ChatRequest) []Change {
 		// 另起一个切片：不改动调用方传进来的那个
@@ -127,9 +138,11 @@ var MergeSameRole = Rule{
 	},
 }
 
-// mergeable 判断一条消息能不能和相邻的同角色消息合并：工具结果和带工具调用的消息不能。
+// mergeable 判断一条消息能不能和相邻的同角色消息合并。只有网关认识的四种角色的纯文字消息能合并：
+// 工具结果、带工具调用的消息、带网关不解释的内容的消息，以及别的角色的消息都不合并。
 func mergeable(m llm.Message) bool {
-	return m.Role != llm.RoleTool && len(m.ToolCalls) == 0
+	known := m.Role == llm.RoleSystem || m.Role == llm.RoleDeveloper || m.Role == llm.RoleUser || m.Role == llm.RoleAssistant
+	return known && len(m.ToolCalls) == 0 && !m.Opaque
 }
 
 // joinContent 把两条消息的内容接在一起，中间空一行；有空的时候不留下多余的空行。

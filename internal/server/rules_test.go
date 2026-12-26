@@ -223,8 +223,8 @@ func TestRulesPreview(t *testing.T) {
 		}{
 			{"不是 JSON", `{model: m}`, http.StatusBadRequest, "不是合法的 JSON"},
 			{"没有 model", `{"messages":[{"role":"user","content":"hi"}]}`, http.StatusBadRequest, "必须提供 model"},
-			{"没有 messages", `{"model":"m"}`, http.StatusBadRequest, "messages"},
-			{"用了还不支持的参数", `{"model":"m","messages":[{"role":"user","content":"hi"}],"logprobs":true}`, http.StatusBadRequest, "暂不支持 logprobs"},
+			{"没有 messages", `{"model":"m"}`, http.StatusBadRequest, "必须提供 messages"},
+			{"消息没有 role：说明是第几条", `{"model":"m","messages":[{"role":"user","content":"hi"},{"content":"hi"}]}`, http.StatusBadRequest, "messages[1].role: 消息必须有 role"},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
