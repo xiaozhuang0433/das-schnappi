@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"slices"
 
@@ -14,8 +15,8 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 )
 
-// 数据面走 Ollama 的 OpenAI 兼容接口（/v1/chat/completions、/v1/completions、/v1/responses、/v1/embeddings）：
-// 请求和应答都是 OpenAI 格式。
+// 数据面走 Ollama 的 OpenAI 兼容接口（/v1/chat/completions、/v1/completions、/v1/responses、/v1/embeddings、/v1/audio/… 这些）：
+// 请求和应答都是 OpenAI 的格式（/v1/messages 是 Anthropic 的格式，也在那里）。
 // 网关把请求原样发过去（只换模型名，对话还换成转换之后的消息），应答原样交回来，不解释它。
 // 探测、列模型这些管理接口仍然走 Ollama 自己的接口（/api/version、/api/tags），拿得到版本号和模型的详细信息。
 
@@ -35,7 +36,12 @@ func (p *ollamaProvider) modelClient() *http.Client {
 // emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
 // 请求没有完成时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
 func (p *ollamaProvider) Chat(ctx context.Context, u Upstream, req *llm.ChatRequest, emit func(chunk []byte) error) error {
-	return p.post(ctx, u, chatPath, "对话响应", openai.EncodeChatRequest(req, req.Model), req.Stream, dataStream, emit)
+	resp, err := p.post(ctx, u, chatTarget, openai.EncodeChatRequest(req, req.Model), "application/json", req.Stream)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return relayReply(ctx, resp, req.Stream, chatTarget, Sink{Chunk: emit})
 }
 
 // Supports 报告 Ollama 有没有 endpoint 这个接口：relayTargets 里登记了的才有（比如它有向量、没有重排）。
@@ -44,55 +50,148 @@ func (p *ollamaProvider) Supports(endpoint llm.Endpoint) bool {
 	return ok
 }
 
-// Relay 把向量、文本补全、Responses 这类原样转发的请求发给上游：只把模型名换成上游那边的，其余的原样发过去；
-// 应答交给 emit（入口协议的格式，原样），网关不解释它。出错的分类和 Chat 一样。
+// Relay 把向量、文本补全、Responses、转写这类原样转发的请求发给上游：只把模型名换成上游那边的，其余的原样发过去；
+// 应答交给 sink（入口协议的格式，原样），网关不解释它。出错的分类和 Chat 一样。
 // Ollama 没有登记的接口（比如重排）不发请求，返回 ErrUnsupported；网关平时先问 Supports，走不到这里。
-func (p *ollamaProvider) Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, emit func(chunk []byte) error) error {
+func (p *ollamaProvider) Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, sink Sink) error {
 	target, ok := relayTargets[req.Endpoint]
 	if !ok {
 		return &Error{Kind: ErrUnsupported, Message: "不支持" + req.Endpoint.Name()}
 	}
-	return p.post(ctx, u, target.path, target.what, openai.EncodeRelayRequest(req, req.Model), req.Stream, target.format, emit)
+	body, contentType := req.Forward(req.Model)
+	resp, err := p.post(ctx, u, target, body, contentType, req.Stream)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return relayReply(ctx, resp, req.Stream, target, sink)
 }
 
-// upstreamTarget 是上游的一个数据面接口：地址、出错时对它的应答的叫法，以及它的事件流是哪一种写法。
+// upstreamTarget 是上游的一个数据面接口：地址、出错时对它的应答的叫法、非流式应答是什么写法，以及它的事件流是哪一种写法。
 type upstreamTarget struct {
 	path, what string
-	format     streamFormat
+	// reply 是非流式应答的写法（见 replyKind）。零值是一个 JSON 对象。
+	reply replyKind
+	// format 是流式应答的写法。不是流式的接口用不到。
+	format streamFormat
 }
+
+// replyKind 是上游一个接口的非流式应答是什么样子。
+type replyKind int
+
+const (
+	// jsonReply：应答是一个 JSON 对象（向量、文本补全这些）。不是一个 JSON 对象、或者是一条错误时按出错处理。
+	jsonReply replyKind = iota
+	// textReply：应答是一段文字，也可能是一个 JSON 对象（转写的 text、srt 这些格式，和 json 格式）。
+	// 类型照上游的写交回去；是一个带 error 的 JSON 对象时按上游出错处理。
+	textReply
+	// bytesReply：应答是二进制的内容（语音合成的音频），读到多少交多少，不去解释它。类型照上游的写。
+	bytesReply
+)
 
 // chatPath 是对话接口的地址。
 const chatPath = "/v1/chat/completions"
 
+// chatTarget 是对话接口。
+var chatTarget = upstreamTarget{path: chatPath, what: "对话响应", format: dataStream}
+
 // relayTargets 是各个原样转发的接口。向量不是流式的，给它配的写法用不到。
 // 重排（/v1/rerank）故意不登记：Ollama 没有这个接口。
 var relayTargets = map[llm.Endpoint]upstreamTarget{
-	llm.EndpointEmbeddings:  {path: "/v1/embeddings", what: "向量响应", format: dataStream},
-	llm.EndpointCompletions: {path: "/v1/completions", what: "补全响应", format: dataStream},
-	llm.EndpointResponses:   {path: "/v1/responses", what: "Responses 应答", format: responseStream},
-	llm.EndpointMessages:    {path: "/v1/messages", what: "Anthropic 格式的应答", format: messageStream},
+	llm.EndpointEmbeddings:    {path: "/v1/embeddings", what: "向量响应", format: dataStream},
+	llm.EndpointCompletions:   {path: "/v1/completions", what: "补全响应", format: dataStream},
+	llm.EndpointResponses:     {path: "/v1/responses", what: "Responses 应答", format: responseStream},
+	llm.EndpointMessages:      {path: "/v1/messages", what: "Anthropic 格式的应答", format: messageStream},
+	llm.EndpointSpeech:        {path: "/v1/audio/speech", what: "语音合成的应答", reply: bytesReply},
+	llm.EndpointTranscription: {path: "/v1/audio/transcriptions", what: "转写的应答", reply: textReply, format: transcriptStream},
+	llm.EndpointTranslation:   {path: "/v1/audio/translations", what: "翻译的应答", reply: textReply, format: transcriptStream},
 }
 
-// post 把请求体发给上游的一个 OpenAI 格式接口，应答交给 emit：非流式是完整的应答体，交一次；流式每读到一行交一次。
-func (p *ollamaProvider) post(ctx context.Context, u Upstream, path, what string, body []byte, stream bool, format streamFormat,
-	emit func(chunk []byte) error) error {
+// post 把请求体发给上游的一个数据面接口，返回状态码为 200 的响应（调用方负责关闭）。contentType 是请求体的类型。
+// 同时告诉上游要什么样的应答：流式请求要事件流，语音合成什么都要（应答是音频），其余的要 JSON。
+func (p *ollamaProvider) post(ctx context.Context, u Upstream, target upstreamTarget, body []byte, contentType string, stream bool) (*http.Response, error) {
 	accept := "application/json"
-	if stream {
+	switch {
+	case stream:
 		accept = "text/event-stream"
+	case target.reply == bytesReply:
+		accept = "*/*"
 	}
-	resp, err := p.send(p.modelClient(), ctx, u, http.MethodPost, path, body, accept)
-	if err != nil {
-		return err
+	return p.do(p.modelClient(), ctx, u, http.MethodPost, target.path, body, contentType, accept)
+}
+
+// relayReply 把上游状态码为 200 的应答交给 sink。
+// 流式的请求（stream 为 true）一行一行地交；非流式按 target.reply 的写法交（见 replyKind）。
+// 读应答时出了错、应答的格式不对，返回 *Error；sink.Chunk 自己返回的错误原样返回。
+func relayReply(ctx context.Context, resp *http.Response, stream bool, target upstreamTarget, sink Sink) error {
+	// 状态码是 200、应答却是一个网页：多半是反向代理（或者认证门户）拦在前面，不是上游给的。
+	// 应答该是 JSON 对象的接口不用单独看：网页本来就不是 JSON 对象
+	if target.reply != jsonReply && !stream && mediaTypeOf(resp) == "text/html" {
+		return badResponse(target.what + "是一个网页，不是预期的内容")
 	}
-	defer resp.Close()
-	if !stream {
-		out, err := readReply(resp, what)
+	if target.reply == bytesReply && mediaTypeOf(resp) != "application/json" {
+		// 应答是音频这类二进制的内容：读到多少交多少，不去解释它。
+		// 上游应答的是 JSON 时走不到这里：多半是状态码 200 却报了错，交给下面按文字的应答处理
+		sink.typed(replyTypeOf(resp))
+		return relayBytes(ctx, resp.Body, sink.Chunk)
+	}
+	if stream {
+		return relayStream(ctx, resp.Body, sink.Chunk, target.format)
+	}
+	if target.reply == jsonReply {
+		out, err := readReply(resp.Body, target.what)
 		if err != nil {
 			return readFailure(ctx, err)
 		}
-		return emit(out)
+		return sink.Chunk(out)
 	}
-	return relayStream(ctx, resp, emit, format)
+	// 应答不一定是 JSON 对象的接口：原样交出去（不去掉两头的空白——转写出来的文字，末尾有没有换行也是它的一部分），
+	// 类型照上游的写。只认一种出错的情况——上游的状态码是 200，应答体却是一条错误
+	out, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return readFailure(ctx, err)
+	}
+	if message, failed := errorIn(out); failed {
+		return &Error{Kind: ErrUpstream, UpstreamMessage: message, Message: target.what + "里是一条错误: " + message}
+	}
+	sink.typed(replyTypeOf(resp))
+	return sink.Chunk(out)
+}
+
+// relayBytes 把上游的应答一段一段地交出去，不攒、不看：读到多少交多少。
+func relayBytes(ctx context.Context, body io.Reader, emit func(chunk []byte) error) error {
+	buf := make([]byte, 32<<10)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			if emitErr := emit(buf[:n]); emitErr != nil {
+				return emitErr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return readFailure(ctx, err)
+		}
+	}
+}
+
+// replyTypeOf 取上游应答的类型。上游没有写时按二进制的内容算。
+func replyTypeOf(resp *http.Response) string {
+	if contentType := resp.Header.Get("Content-Type"); contentType != "" {
+		return contentType
+	}
+	return "application/octet-stream"
+}
+
+// mediaTypeOf 取上游应答的类型（Content-Type 里分号前面的那一部分，小写）。写得不合规矩、或者没有写时为空。
+func mediaTypeOf(resp *http.Response) string {
+	mediaType, _, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
+	if err != nil {
+		return ""
+	}
+	return mediaType
 }
 
 // streamFormat 说明上游的一种事件流：怎么认出它的收尾，怎么认出上游在流里报的错。
@@ -119,6 +218,7 @@ var dataStream = streamFormat{
 // 没有结束标记，以类型在 terminal 里的一个事件收尾。
 // 上游出错时是一个 error 事件，或者一个失败的收尾事件（response.failed，原因写在 response.error 里）。
 // 带 event: 行的流先把这一行攒一个事件（见 namedEvents），等数据行看过不是错误再一起交出去。
+// 不带 event: 行、只有 data: 一行的写法（转写的事件流在 Ollama 上是这样）也认得。
 func namedEventStream(missing string, terminal ...string) streamFormat {
 	return streamFormat{
 		inspect: func(line []byte) (bool, error) {
@@ -171,6 +271,10 @@ var responseStream = namedEventStream("上游的流在没有收尾事件的情�
 // messageStream 是 Anthropic 的 Messages 的事件流，以 message_stop 收尾。
 // 上游出错时是一个 error 事件，原因写在 error.message 里。
 var messageStream = namedEventStream("上游的流在没有 message_stop 这个收尾事件的情况下就断了", "message_stop")
+
+// transcriptStream 是转写、翻译的事件流：一行一个 data: {"type": "transcript.text.delta", …}，以 transcript.text.done 收尾
+// （有的上游每个事件前面还带一行 event: <类型>）。上游出错时是一个 error 事件，或者一条带 error 字段的数据。
+var transcriptStream = namedEventStream("上游的流在没有 transcript.text.done 这个收尾事件的情况下就断了", "transcript.text.done")
 
 // upstreamSays 构造一个「上游在流里报了错」的错误；message 是上游给的说明，没有时说它没给。
 func upstreamSays(prefix, message string) error {

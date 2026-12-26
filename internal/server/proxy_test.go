@@ -39,7 +39,8 @@ var streamLines = []string{
 }
 
 // chatOllama 是一个行为像 Ollama 的 OpenAI 兼容接口的测试服务：应答 /v1/chat/completions、/v1/completions、/v1/responses、
-// /v1/messages（Anthropic 的写法）、/v1/embeddings 和 /api/tags（列模型仍然走 Ollama 自己的接口），并记下最近一次收到的请求。
+// /v1/messages（Anthropic 的写法）、/v1/embeddings、/v1/audio/…（见 audio_test.go）和 /api/tags（列模型仍然走 Ollama 自己的接口），
+// 并记下最近一次收到的请求。
 // 请求里的模型名决定它怎么应答：正常模型照常回答；missing 返回 404；rejected 返回 400；html 回一个网页；
 // broken-stream 流到一半就断开；error-in-stream 的流第一行就是一条错误；
 // tools、single-tool、no-tools 是会用工具的模型（见 tools_test.go）。
@@ -51,6 +52,8 @@ type chatOllama struct {
 	raw string
 	// chats 是一共收到多少个对话请求。
 	chats atomic.Int32
+	// uploads 是转写、翻译接口收到过的上传（见 audio_test.go），最新的在后面。
+	uploads []seenUpload
 }
 
 func newFakeOllama(t *testing.T) *chatOllama {
@@ -88,6 +91,18 @@ func newFakeOllama(t *testing.T) *chatOllama {
 		}
 		messageModelReply(w, req)
 	})
+	mux.HandleFunc("/v1/audio/speech", func(w http.ResponseWriter, r *http.Request) {
+		req, ok := f.remember(w, r)
+		if !ok {
+			return
+		}
+		speechModelReply(w, req)
+	})
+	for path := range map[string]bool{transcriptionsPath: true, translationsPath: true} {
+		mux.HandleFunc(path, func(w http.ResponseWriter, r *http.Request) {
+			f.rememberUpload(w, r)
+		})
+	}
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
 		req, ok := f.remember(w, r)
 		if !ok {

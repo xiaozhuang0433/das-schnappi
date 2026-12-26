@@ -93,6 +93,16 @@ func (p *ollamaProvider) get(ctx context.Context, u Upstream, path string, v any
 
 // send 用 client 向上游发一个请求，返回状态码为 200 时的响应体（调用方负责关闭）。accept 是告诉上游要什么样的应答。
 func (p *ollamaProvider) send(client *http.Client, ctx context.Context, u Upstream, method, path string, body []byte, accept string) (io.ReadCloser, error) {
+	resp, err := p.do(client, ctx, u, method, path, body, "application/json", accept)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Body, nil
+}
+
+// do 和 send 一样，返回的是整个响应（应答的头和体都要用的时候，比如照上游的写交回应答的类型）。
+// body 是请求体（为 nil 时不带），contentType 是它的类型。
+func (p *ollamaProvider) do(client *http.Client, ctx context.Context, u Upstream, method, path string, body []byte, contentType, accept string) (*http.Response, error) {
 	url := strings.TrimRight(u.BaseURL, "/") + path
 	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
@@ -100,7 +110,7 @@ func (p *ollamaProvider) send(client *http.Client, ctx context.Context, u Upstre
 	}
 	req.Header.Set("Accept", accept)
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Content-Type", contentType)
 	}
 
 	resp, err := client.Do(req)
@@ -123,7 +133,7 @@ func (p *ollamaProvider) send(client *http.Client, ctx context.Context, u Upstre
 		}
 		return nil, &Error{Kind: ErrUpstream, Status: resp.StatusCode, UpstreamMessage: detail, Message: message}
 	}
-	return resp.Body, nil
+	return resp, nil
 }
 
 // cancelled 把「请求被取消」包装成连不上上游：请求确实没有完成。

@@ -1,5 +1,5 @@
 // Package server 是网关的 HTTP 服务：控制台的页面、管理接口和登录，
-// 以及给调用方用的 OpenAI 兼容接口（对话、向量、模型列表，/v1/…）。
+// 以及给调用方用的数据面接口：OpenAI 兼容的（对话、向量、音频、模型列表，/v1/…），和 Anthropic 写法的对话（/v1/messages）。
 package server
 
 import (
@@ -82,7 +82,7 @@ func New(opts Options) *Server {
 	// 第一次启动时创建第一个账号；登录之后改自己的密码
 	mux.HandleFunc("POST /api/auth/setup", s.handleSetup)
 	mux.HandleFunc("PUT /api/auth/password", s.handleChangePassword)
-	// 数据面：OpenAI 兼容的对话、文本补全、Responses、向量接口和模型列表，挂在根路径的 /v1 下；
+	// 数据面：OpenAI 兼容的对话、文本补全、Responses、向量、音频接口和模型列表，挂在根路径的 /v1 下；
 	// /v1/messages 是 Anthropic 写法的对话接口
 	mux.HandleFunc("POST "+chatCompletionsPath, s.handleChatCompletions)
 	mux.HandleFunc("POST "+completionsPath, s.handleCompletions)
@@ -91,6 +91,10 @@ func New(opts Options) *Server {
 	mux.HandleFunc("POST "+rerankPath, s.handleRerank)
 	// Anthropic 写法的对话接口：错误也按 Anthropic 的格式应答
 	mux.HandleFunc("POST "+messagesPath, s.handleMessages)
+	// 音频（OpenAI 的写法）：语音合成交回音频，转写和翻译是上传文件
+	mux.HandleFunc("POST "+speechPath, s.handleSpeech)
+	mux.HandleFunc("POST "+transcriptionsPath, s.handleTranscription)
+	mux.HandleFunc("POST "+translationsPath, s.handleTranslation)
 	mux.HandleFunc("POST "+embeddingsPath, s.handleEmbeddings)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
 	// 一个模型的详情。模型名里可以带斜杠，所以写成通配到结尾；它比下面 /v1/ 的兜底具体，优先匹配

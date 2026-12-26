@@ -37,17 +37,35 @@ func ChatProviderFor(u Upstream) (ChatProvider, bool) {
 	return chat, ok
 }
 
+// Sink 是适配器交出应答的口：原样转发的请求（RelayProvider）用它。
+type Sink struct {
+	// Chunk 交出一段应答。非流式时是完整的应答体，交一次；流式时每读到一段交一次，读到哪里交到哪里。
+	// 返回错误（调用方已经断开）时适配器要立即停止，并把这个错误原样返回。
+	Chunk func(chunk []byte) error
+	// Type 说明应答是什么类型（Content-Type 的值），在交出第一段应答之前调用。
+	// 只有应答不是 JSON 对象的接口用得上（转写出来的文字、语音合成的音频）：这些应答原样交回，类型也只能照上游的写。
+	// 应答是 JSON 对象或者事件流的接口不用调用，类型由入口那一层按入口协议决定。
+	Type func(contentType string)
+}
+
+// typed 说明应答的类型。调用方没有要这个说明（Type 为 nil）时什么都不做。
+func (s Sink) typed(contentType string) {
+	if s.Type != nil {
+		s.Type(contentType)
+	}
+}
+
 // RelayProvider 是支持原样转发的上游适配器：向量、文本补全这类接口，网关不解释请求的正文，应答也原样交回。
 // 和对话一样是单独的接口：不是每类上游都有这个能力；同一个适配器也不一定有每一个接口（见 Supports）。
 type RelayProvider interface {
 	// Supports 报告这类上游有没有 endpoint 这个接口（比如 Ollama 有向量、没有重排）。
 	// 没有的接口网关不调用 Relay，直接按「上游不支持」回答（501）。
 	Supports(endpoint llm.Endpoint) bool
-	// Relay 把请求发给上游。非流式时把完整的应答体交给 emit 一次；流式时每读到一行交给 emit，读到哪里交到哪里。
+	// Relay 把请求发给上游，应答交给 sink：非流式时把完整的应答体交一次；流式时每读到一行交一次，读到哪里交到哪里。
 	// 应答是上游的原样应答（入口协议的格式），入口那一层原样交回调用方，网关不解释它。
-	// emit 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
+	// sink.Chunk 返回错误（调用方已经断开）时立即停止，并把这个错误原样返回。
 	// 请求没有完成时返回 *Error，可以按 ErrUnreachable、ErrUpstream、ErrBadResponse 分类。
-	Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, emit func(chunk []byte) error) error
+	Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, sink Sink) error
 }
 
 // RelayProviderFor 返回这类上游的原样转发适配器；这类上游不支持时 ok 为 false。

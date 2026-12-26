@@ -75,23 +75,17 @@ func EncodeChatRequest(req *llm.ChatRequest, model string) []byte {
 	return encodeObject(fields)
 }
 
+// 下面几个小工具各入口协议都用得上，实现放在中间格式那个包里。
+
 // encodeObject 把「字段名 → 原样的值」拼成一个 JSON 对象，字段按名字的先后排；值原样照抄。
 func encodeObject(fields map[string]json.RawMessage) []byte {
-	var out bytes.Buffer
-	out.WriteByte('{')
-	for i, name := range slices.Sorted(maps.Keys(fields)) {
-		if i > 0 {
-			out.WriteByte(',')
-		}
-		out.WriteString(string(jsonString(name)))
-		out.WriteByte(':')
-		out.Write(fields[name])
-	}
-	out.WriteByte('}')
-	return out.Bytes()
+	return llm.EncodeObject(fields)
 }
 
-// 下面三个小工具各入口协议都用得上，实现放在中间格式那个包里。
+// jsonString 把一个字符串写成 JSON 的写法。不转义 <、>、&：转义了意思也一样，但那就不是原来的写法了。
+func jsonString(text string) json.RawMessage {
+	return llm.JSONString(text)
+}
 
 // decodeObject 把一个请求体解析成「字段名 → 原样的值」。语法错了和「是合法 JSON 但不是对象」分开说。
 func decodeObject(body []byte) (map[string]json.RawMessage, error) {
@@ -329,13 +323,4 @@ func buildMessage(m llm.Message) json.RawMessage {
 	}
 	out, _ := json.Marshal(object)
 	return out
-}
-
-// jsonString 把一个字符串写成 JSON 的写法。不转义 <、>、&：转义了意思也一样，但那就不是原来的写法了。
-func jsonString(text string) json.RawMessage {
-	var out bytes.Buffer
-	encoder := json.NewEncoder(&out)
-	encoder.SetEscapeHTML(false)
-	_ = encoder.Encode(text)
-	return bytes.TrimRight(out.Bytes(), "\n")
 }

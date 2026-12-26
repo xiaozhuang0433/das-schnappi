@@ -15,7 +15,8 @@ import (
 )
 
 // 数据面接口。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式
-// （/v1/messages 是例外，它是 Anthropic 的写法）。这里是对话、Anthropic 格式的对话和模型列表；向量这类原样转发的接口见 relay.go。
+// （/v1/messages 是例外，它是 Anthropic 的写法）。这里是对话、Anthropic 格式的对话和模型列表；
+// 向量、音频这类原样转发的接口见 relay.go。
 const (
 	chatCompletionsPath = "/v1/chat/completions"
 	completionsPath     = "/v1/completions"
@@ -23,8 +24,12 @@ const (
 	rerankPath          = "/v1/rerank"
 	messagesPath        = "/v1/messages"
 	embeddingsPath      = "/v1/embeddings"
+	speechPath          = "/v1/audio/speech"
+	transcriptionsPath  = "/v1/audio/transcriptions"
+	translationsPath    = "/v1/audio/translations"
 	modelsPath          = "/v1/models"
-	// maxBody 是对话、文本补全、Responses、重排和 Anthropic 格式对话请求体的上限。消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多。
+	// maxBody 是对话、文本补全、Responses、重排、Anthropic 格式对话和音频请求体的上限。
+	// 消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多；音频是上传的文件。
 	maxBody = 32 << 20
 	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本。
 	maxEmbeddingsBody = 16 << 20
@@ -59,15 +64,31 @@ func (s *Server) handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// replyFormat 是一类应答在入口这一层的写法：应答里的模型名在什么地方、错误怎么写（流开始之前是错误体，开始之后是流里的一条）。
-// 同一种写法的接口共用一份，见下面几个。
+// wire 是流式应答在 HTTP 这一层的样子：响应头怎么写、每一段怎么交出去。
+type wire int
+
+const (
+	// wireSSE 是事件流：Content-Type 是 text/event-stream，每写出一段就立即发给调用方。
+	wireSSE wire = iota
+	// wireOpaque 是原样的字节（语音合成的音频）：类型照上游的写，每读到一段就立即发给调用方。
+	wireOpaque
+)
+
+// replyFormat 是一类应答在入口这一层的写法：应答里的模型名在什么地方、错误怎么写（流开始之前是错误体，开始之后是流里的一条）、
+// 流式的应答在 HTTP 这一层是什么样子。同一种写法的接口共用一份，见下面几个。
 type replyFormat struct {
 	// model 把一段应答里的模型名换成调用方请求的名字。target 是这段应答来自的目标在上游那边的模型名。
+	// 为 nil 表示应答里没有模型名可换（转写、语音合成）。
 	model func(body []byte, target, requested string) []byte
 	// errorBody 把错误编码成这种写法的错误响应体，并给出该用的 HTTP 状态码。
 	errorBody func(err error) (int, any)
 	// streamError 在流已经开始之后写出一条错误。
+	// 为 nil 表示应答里写不进错误（语音合成的音频）：流中途出错时只能断开连接。
 	streamError func(w io.Writer, err error) error
+	// wire 是流式应答在 HTTP 这一层的样子。
+	wire wire
+	// upstreamType 为 true 表示非流式的应答类型照上游的写：应答不一定是 JSON 的接口用得上（转写出来的文字有 json、text、srt 这些格式）。
+	upstreamType bool
 }
 
 var (
@@ -79,6 +100,12 @@ var (
 	// messagesFormat 是 Anthropic 的 Messages 的写法：流式时模型名在 message_start 事件的 message 对象里，
 	// 错误体是 {"type": "error", "error": {…}}，流里的错误是一个 error 事件。
 	messagesFormat = replyFormat{model: rewriteMessageModel, errorBody: anthropic.ErrorBody, streamError: anthropic.WriteStreamError}
+	// speechFormat 是语音合成的写法：应答是音频，原样交回，类型照上游的写（如 audio/wav），里面没有模型名可换。
+	// 流里写不进错误：上游中途出错时直接断开连接，免得调用方把半截音频当成完整的
+	speechFormat = replyFormat{errorBody: openai.ErrorBody, wire: wireOpaque}
+	// transcriptionFormat 是转写、翻译的写法：应答里没有模型名；非流式时类型照上游的写；
+	// 流式是事件流，流里的错误是一条数据（data: {"error": …}）
+	transcriptionFormat = replyFormat{errorBody: openai.ErrorBody, streamError: openai.WriteStreamError, upstreamType: true}
 )
 
 // formatForPath 是一个数据面的地址该用的写法，用在还不知道是哪个接口的地方（没通过密钥校验、没有登记的接口）。
@@ -107,9 +134,10 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, erro
 // 非流式时上游的应答体原样写给调用方。
 // 流式时上游每写出一段，就立即原样写给调用方。响应头推迟到写出第一段时才发：如果上游在开工之前就出了错（比如找不到模型），
 // 还能用正常的状态码返回错误。经路由转发时前面失败的目标会被换掉，所以去向也要等到这时才定得下来。
-// 收尾（对话、文本补全是结束标记 data: [DONE]，Responses 是一个事件）是上游写的，原样带回来；流中途出了错时不再有收尾，改成写一条错误。
+// 收尾（对话、文本补全是结束标记 data: [DONE]，Responses 是一个事件）是上游写的，原样带回来；流中途出了错时不再有收尾，改成写一条错误
+// （应答是音频的语音合成除外：流里写不进错误，直接断开连接）。
 //
-// format 说明这类应答怎么改写模型名、出错时怎么在流里写错误。
+// format 说明这类应答怎么改写模型名、出错时怎么在流里写错误、流式的应答是什么样子。
 // model 是调用方请求的模型名：经路由转发时，应答里的模型名要换回它。
 // send 把请求发给网关；网关交来的每一段应答经 emit 交给这里，附带说明它来自哪个目标。
 func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFormat, model string, stream bool,
@@ -123,10 +151,14 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFor
 		started = true
 		s.forwardHeaders(w, call, requestID(r.Context()))
 		header := w.Header()
-		header.Set("Content-Type", "text/event-stream; charset=utf-8")
-		header.Set("Cache-Control", "no-cache")
-		// 让 nginx 这类反向代理不要缓冲这个响应
-		header.Set("X-Accel-Buffering", "no")
+		if format.wire == wireOpaque {
+			header.Set("Content-Type", upstreamType(call))
+		} else {
+			header.Set("Content-Type", "text/event-stream; charset=utf-8")
+			header.Set("Cache-Control", "no-cache")
+			// 让 nginx 这类反向代理不要缓冲这个响应
+			header.Set("X-Accel-Buffering", "no")
+		}
 		w.WriteHeader(http.StatusOK)
 	}
 	var reply []byte
@@ -136,7 +168,10 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFor
 			return nil
 		}
 		start(c)
-		if _, err := w.Write(format.model(chunk, c.Target.Model, model)); err != nil {
+		if format.model != nil {
+			chunk = format.model(chunk, c.Target.Model, model)
+		}
+		if _, err := w.Write(chunk); err != nil {
 			return err
 		}
 		return rc.Flush()
@@ -147,8 +182,23 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFor
 	}
 	if !stream {
 		s.forwardHeaders(w, call, requestID(r.Context()))
+		if format.upstreamType {
+			// 应答不一定是 JSON（转写的 text、srt 这些格式）：原样交回，类型照上游的写
+			w.Header().Set("Content-Type", upstreamType(call))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(reply)
+			return
+		}
 		writeJSONBody(w, http.StatusOK, format.model(reply, call.Target.Model, model))
 	}
+}
+
+// upstreamType 取一个应答的类型：照上游的写（适配器记在 Call.ReplyType 上）。上游没有说明时按二进制的内容算。
+func upstreamType(call *gateway.Call) string {
+	if call != nil && call.ReplyType != "" {
+		return call.ReplyType
+	}
+	return "application/octet-stream"
 }
 
 // rewriteModel 把应答里的模型名换回调用方请求的名字。
@@ -193,9 +243,7 @@ func (s *Server) handleMessages(w http.ResponseWriter, r *http.Request) {
 		s.writeForwardError(w, r, messagesFormat, nil, err, false)
 		return
 	}
-	s.respond(w, r, messagesFormat, req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
-		return s.gateway.Relay(r.Context(), req, requestID(r.Context()), emit)
-	})
+	s.relay(w, r, messagesFormat, req)
 }
 
 // forwardHeaders 写下说明请求去向的响应头：交给了哪个上游、在上游那边用的哪个模型、命中了哪些转换规则。
@@ -265,7 +313,8 @@ func handleV1NotFound(w http.ResponseWriter, r *http.Request) {
 
 // writeForwardError 把转发过程中的错误返回给调用方。数据面的接口共用。
 // call 是出错的（或者第一个出错的）那一次调用；在选去处这一步就出错时为 nil。
-// streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误，按 format 的写法写。
+// streaming 为 true 表示流式响应已经开始、状态码发出去了：这时只能在流里写一条错误，按 format 的写法写；
+// 应答是音频这类写不进错误的，直接断开连接。
 func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, format replyFormat, call *gateway.Call, err error, streaming bool) {
 	if r.Context().Err() != nil {
 		s.callerGone(w, err)
@@ -284,6 +333,11 @@ func (s *Server) writeForwardError(w http.ResponseWriter, r *http.Request, forma
 	s.logForwardError(upstreamID, model, err, status)
 
 	if streaming {
+		if format.streamError == nil {
+			// 应答是音频，流里写不进错误：直接断开连接，让调用方知道这段应答不完整。
+			// panic(http.ErrAbortHandler) 是 net/http 的约定：处理函数这样中止一个响应，外层的 panic 恢复会把它原样抛回去
+			panic(http.ErrAbortHandler)
+		}
 		_ = format.streamError(w, err)
 		return
 	}

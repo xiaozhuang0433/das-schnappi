@@ -35,28 +35,77 @@ func (s *Server) handleRerank(w http.ResponseWriter, r *http.Request) {
 	s.relayRequest(w, r, llm.EndpointRerank, maxBody)
 }
 
-// relayRequest 是原样转发的接口（向量、文本补全、Responses、重排）共用的处理过程：读出请求体、解析、交给网关、把应答写给调用方。
-// limit 是请求体的上限。和对话接口一样，网关只看 model、stream（向量除外）和这个接口必有的一样在不在，其余的参数原样带给上游。
+// handleSpeech 是 POST /v1/audio/speech：接收语音合成请求（给一段文字，交回音频），转发给上游。
+// 网关只看 model 和 input 在不在：voice、response_format、speed、stream_format 这些原样交给上游，支不支持由上游决定
+// （Ollama 的 response_format 只认 wav 和 pcm）。
+func (s *Server) handleSpeech(w http.ResponseWriter, r *http.Request) {
+	s.relayRequest(w, r, llm.EndpointSpeech, maxBody)
+}
+
+// handleTranscription 是 POST /v1/audio/transcriptions：把一段语音转成文字，转发给上游。
+func (s *Server) handleTranscription(w http.ResponseWriter, r *http.Request) {
+	s.relayUpload(w, r, llm.EndpointTranscription)
+}
+
+// handleTranslation 是 POST /v1/audio/translations：把一段语音译成英文的文字，转发给上游。
+func (s *Server) handleTranslation(w http.ResponseWriter, r *http.Request) {
+	s.relayUpload(w, r, llm.EndpointTranslation)
+}
+
+// relayRequest 是请求体是 JSON、原样转发的接口（向量、文本补全、Responses、重排、语音合成）共用的处理过程：
+// 读出请求体、解析、交给网关、把应答写给调用方。limit 是请求体的上限。
+// 和对话接口一样，网关只看 model、stream（不是流式的接口不看）和这个接口必有的一样在不在，其余的参数原样带给上游。
 func (s *Server) relayRequest(w http.ResponseWriter, r *http.Request, endpoint llm.Endpoint, limit int64) {
+	format := formatFor(endpoint)
 	body, err := readBody(w, r, limit)
 	if err != nil {
-		s.writeForwardError(w, r, formatFor(endpoint), nil, err, false)
+		s.writeForwardError(w, r, format, nil, err, false)
 		return
 	}
 	req, err := openai.DecodeRelayRequest(body, endpoint)
 	if err != nil {
-		s.writeForwardError(w, r, formatFor(endpoint), nil, err, false)
+		s.writeForwardError(w, r, format, nil, err, false)
 		return
 	}
-	s.respond(w, r, formatFor(endpoint), req.Model, req.Stream, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
+	s.relay(w, r, format, req)
+}
+
+// relayUpload 是上传文件、原样转发的接口（转写、翻译）共用的处理过程：请求是 multipart/form-data，file 是音频文件，
+// 其余的参数是表单字段。网关只看 model、stream 和 file 在不在，language、prompt、response_format、temperature 这些
+// 连同文件原样带给上游。请求体的上限和别的接口一样是 32 MB（OpenAI 的这个接口限文件 25 MB）。
+func (s *Server) relayUpload(w http.ResponseWriter, r *http.Request, endpoint llm.Endpoint) {
+	body, err := readBody(w, r, maxBody)
+	if err != nil {
+		s.writeForwardError(w, r, transcriptionFormat, nil, err, false)
+		return
+	}
+	req, err := openai.DecodeTranscription(body, r.Header.Get("Content-Type"), endpoint)
+	if err != nil {
+		s.writeForwardError(w, r, transcriptionFormat, nil, err, false)
+		return
+	}
+	s.relay(w, r, transcriptionFormat, req)
+}
+
+// relay 把解析好的原样转发的请求交给网关，把应答写给调用方。
+// 流式与否看请求，只有一处例外：语音合成的应答是音频，一律读到多少交多少（见 replyFormat 的 wire）。
+func (s *Server) relay(w http.ResponseWriter, r *http.Request, format replyFormat, req *llm.RelayRequest) {
+	s.respond(w, r, format, req.Model, req.Stream || format.wire == wireOpaque, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
 		return s.gateway.Relay(r.Context(), req, requestID(r.Context()), emit)
 	})
 }
 
-// formatFor 是一个原样转发的接口的应答的写法：只有 Responses 是它自己的一种。
+// formatFor 是一个原样转发的接口的应答的写法。
 func formatFor(endpoint llm.Endpoint) replyFormat {
-	if endpoint == llm.EndpointResponses {
+	switch endpoint {
+	case llm.EndpointResponses:
 		return responsesFormat
+	case llm.EndpointMessages:
+		return messagesFormat
+	case llm.EndpointSpeech:
+		return speechFormat
+	case llm.EndpointTranscription, llm.EndpointTranslation:
+		return transcriptionFormat
 	}
 	return chatFormat
 }

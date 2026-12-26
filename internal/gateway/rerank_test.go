@@ -13,7 +13,6 @@ import (
 	"testing"
 
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
-	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 	"github.com/xiaozhuang0433/das-schnappi/internal/routing"
 	"github.com/xiaozhuang0433/das-schnappi/internal/upstream"
 )
@@ -44,12 +43,13 @@ func (p *rerankProvider) Supports(endpoint llm.Endpoint) bool {
 	return endpoint == llm.EndpointRerank
 }
 
-func (p *rerankProvider) Relay(_ context.Context, _ upstream.Upstream, req *llm.RelayRequest, emit func([]byte) error) error {
-	p.seen = append(p.seen, string(openai.EncodeRelayRequest(req, req.Model)))
+func (p *rerankProvider) Relay(_ context.Context, _ upstream.Upstream, req *llm.RelayRequest, sink upstream.Sink) error {
+	body, _ := req.Forward(req.Model)
+	p.seen = append(p.seen, string(body))
 	if p.err != nil {
 		return p.err
 	}
-	return emit([]byte(rerankReply))
+	return sink.Chunk([]byte(rerankReply))
 }
 
 // useReranker 让 id 是这几个的上游由 p 应答重排，其余的上游照旧按类型去找适配器（Ollama 走真的那一个）。

@@ -11,7 +11,8 @@ import (
 var relayProviderFor = upstream.RelayProviderFor
 
 // Relay 把一次原样转发的请求（向量这类网关不解释正文的请求）发给上游，应答原样交给 emit：
-// 非流式时是完整的应答体，交一次；流式时每读到一行交一次。emit 的第一个参数说明这一段输出来自哪个目标。
+// 非流式时是完整的应答体，交一次；流式时每读到一段交一次。emit 的第一个参数说明这一段输出来自哪个目标。
+// 语音合成这类应答不是 JSON 的接口，上游应答的类型记在返回的 Call 的 ReplyType 上。
 //
 // 去处的选择和 Chat 一样：模型名命中路由时是路由的目标（有权重的抽过签，备用的排在最后），否则按模型名直接找上游。
 // 故障转移也和 Chat 一样，只发生在开工之前：排在前的目标失败了——连不上、返回了错误、应答的格式不对——就换下一个，
@@ -41,17 +42,22 @@ func (s *Service) Relay(ctx context.Context, req *llm.RelayRequest, trace string
 		attempt := *req
 		attempt.Model = target.Model
 		emitted := false
-		fromUpstream, err := call.relay(ctx, &attempt, func(chunk []byte) error {
-			emitted = true
-			return emit(call, chunk)
-		})
+		sink := upstream.Sink{
+			Chunk: guarded(func(chunk []byte) error {
+				emitted = true
+				return emit(call, chunk)
+			}),
+			Type: func(contentType string) { call.ReplyType = contentType },
+		}
+		fromUpstream, err := call.relay(ctx, &attempt, sink)
 		// 已经给调用方写出过内容（换了也没法从头再来），或者调用方断开了（换了也没人接收）：不换目标
 		return call, fromUpstream && !emitted && ctx.Err() == nil, err
 	})
 }
 
-// relay 把原样转发的请求发给这个目标的上游，应答交给 emit。出错时返回的错误已经整理成可以交给调用方的；
+// relay 把原样转发的请求发给这个目标的上游，应答交给 sink（应答的类型记在 Call.ReplyType 上）。
+// 出错时返回的错误已经整理成可以交给调用方的；
 // 第一个返回值说明是不是这个目标的上游出了问题（见 Call.chat）。
-func (c *Call) relay(ctx context.Context, req *llm.RelayRequest, emit func(chunk []byte) error) (bool, error) {
-	return settle(c.relayer.Relay(ctx, c.Target.Upstream, req, guarded(emit)), c.Target)
+func (c *Call) relay(ctx context.Context, req *llm.RelayRequest, sink upstream.Sink) (bool, error) {
+	return settle(c.relayer.Relay(ctx, c.Target.Upstream, req, sink), c.Target)
 }

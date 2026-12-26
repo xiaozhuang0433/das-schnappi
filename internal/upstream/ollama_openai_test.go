@@ -488,10 +488,15 @@ func embedReq(t *testing.T, body string) *llm.RelayRequest {
 	return req
 }
 
+// relayWith 让 Relay 收一个只收内容的口：这些用例不看应答的类型。
+func relayWith(p *ollamaProvider, ctx context.Context, u Upstream, req *llm.RelayRequest, emit func([]byte) error) error {
+	return p.Relay(ctx, u, req, Sink{Chunk: emit})
+}
+
 // relayAll 发一次原样转发的请求，把交给 emit 的每一段拼起来返回。
 func relayAll(ctx context.Context, p *ollamaProvider, u Upstream, req *llm.RelayRequest) (string, error) {
 	var out strings.Builder
-	err := p.Relay(ctx, u, req, func(chunk []byte) error {
+	err := relayWith(p, ctx, u, req, func(chunk []byte) error {
 		out.Write(chunk)
 		return nil
 	})
@@ -588,7 +593,7 @@ func TestOllamaProvider_Relay_Completions(t *testing.T) {
 		})
 		emit, chunks := collectChunks()
 
-		err := p.Relay(context.Background(), u, completeReq(t, `{"model":"m","prompt":"hi","stream":true}`), emit)
+		err := relayWith(p, context.Background(), u, completeReq(t, `{"model":"m","prompt":"hi","stream":true}`), emit)
 
 		if err != nil {
 			t.Fatalf("Relay() 报错: %v", err)
@@ -613,7 +618,7 @@ func TestOllamaProvider_Relay_Completions(t *testing.T) {
 		})
 		emit, chunks := collectChunks()
 
-		err := p.Relay(context.Background(), u, completeReq(t, `{"model":"m","prompt":"hi","stream":true}`), emit)
+		err := relayWith(p, context.Background(), u, completeReq(t, `{"model":"m","prompt":"hi","stream":true}`), emit)
 
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || !strings.Contains(err.Error(), "断了") || len(chunks()) != 2 {
@@ -654,7 +659,7 @@ func relayStreamText(t *testing.T, text string) (error, string) {
 		io.WriteString(w, text)
 	})
 	emit, chunks := collectChunks()
-	err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+	err := relayWith(p, context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
 	var out strings.Builder
 	for _, c := range chunks() {
 		out.Write(c)
@@ -716,7 +721,7 @@ func TestOllamaProvider_Relay_Responses(t *testing.T) {
 		})
 		emit, chunks := collectChunks()
 
-		err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+		err := relayWith(p, context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
 
 		if err != nil {
 			t.Fatalf("Relay() 报错: %v", err)
@@ -836,7 +841,7 @@ func TestOllamaProvider_Relay_Responses(t *testing.T) {
 		})
 		emit, chunks := collectChunks()
 
-		err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+		err := relayWith(p, context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
 
 		var got strings.Builder
 		for _, c := range chunks() {
@@ -851,7 +856,7 @@ func TestOllamaProvider_Relay_Responses(t *testing.T) {
 		p, u := newFakeOpenAI(t, func(w http.ResponseWriter, _ *http.Request) { io.WriteString(w, "<html>登录页</html>\n") })
 		emit, chunks := collectChunks()
 
-		err := p.Relay(context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
+		err := relayWith(p, context.Background(), u, responsesReq(t, `{"model":"m","input":"hi","stream":true}`), emit)
 
 		var e *Error
 		if !errors.As(err, &e) || !errors.Is(err, ErrBadResponse) || len(chunks()) != 0 {
@@ -951,7 +956,7 @@ func relayMessageStream(t *testing.T, text string) (error, string) {
 		io.WriteString(w, text)
 	})
 	emit, chunks := collectChunks()
-	err := p.Relay(context.Background(), u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"stream":true}`), emit)
+	err := relayWith(p, context.Background(), u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[{"role":"user","content":"hi"}],"stream":true}`), emit)
 	var out strings.Builder
 	for _, c := range chunks() {
 		out.Write(c)
@@ -1013,7 +1018,7 @@ func TestOllamaProvider_Relay_Messages(t *testing.T) {
 		})
 		emit, chunks := collectChunks()
 
-		err := p.Relay(context.Background(), u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[],"stream":true}`), emit)
+		err := relayWith(p, context.Background(), u, messageReq(t, `{"model":"m","max_tokens":32,"messages":[],"stream":true}`), emit)
 
 		if err != nil {
 			t.Fatalf("Relay() 报错: %v", err)

@@ -37,13 +37,16 @@ func TestClone(t *testing.T) {
 // Endpoint.Name 用在不支持这个接口的说明里；没有登记的接口原样写出。
 func TestEndpointName(t *testing.T) {
 	tests := map[Endpoint]string{
-		EndpointEmbeddings:  "向量",
-		EndpointCompletions: "文本补全",
-		EndpointResponses:   "Responses",
-		EndpointMessages:    "Anthropic 格式的对话接口",
-		EndpointRerank:      "重排接口",
-		Endpoint("nope"):    "nope",
-		Endpoint(""):        "",
+		EndpointEmbeddings:    "向量",
+		EndpointCompletions:   "文本补全",
+		EndpointResponses:     "Responses",
+		EndpointMessages:      "Anthropic 格式的对话接口",
+		EndpointRerank:        "重排接口",
+		EndpointSpeech:        "语音合成接口",
+		EndpointTranscription: "语音转文字接口",
+		EndpointTranslation:   "语音翻译接口",
+		Endpoint("nope"):      "nope",
+		Endpoint(""):          "",
 	}
 	for endpoint, want := range tests {
 		if got := endpoint.Name(); got != want {

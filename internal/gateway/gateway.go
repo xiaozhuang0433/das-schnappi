@@ -96,6 +96,10 @@ type Call struct {
 	After  string
 	// Changes 是转换规则对这次请求做的改动，用于转换记录。
 	Changes []transform.Change
+	// ReplyType 是上游应答的类型（Content-Type）。只有应答不是 JSON 对象、也不是事件流的接口有它——
+	// 转写出来的文字（json、text、srt 这些格式不一样）、语音合成的音频：这些应答原样交回，类型也只能照上游的写。
+	// 其余的接口为空，应答的类型由入口那一层按入口协议决定。适配器在交出第一段应答之前说明它。
+	ReplyType string
 
 	// provider 与 relayer 是发这次调用要用的适配器：对话用前者，原样转发的请求用后者。
 	provider upstream.ChatProvider
