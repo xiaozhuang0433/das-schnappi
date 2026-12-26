@@ -47,6 +47,7 @@ const rows = computed(() => {
     { label: '向量接口', value: 'POST /v1/embeddings' },
     { label: '重排接口', value: 'POST /v1/rerank' },
     { label: '音频接口', value: 'POST /v1/audio/speech、/v1/audio/transcriptions、/v1/audio/translations' },
+    { label: 'Ollama 写法的接口', value: 'POST /api/chat、/api/generate、/api/embed、/api/show；GET /api/tags、/api/version、/api/ps' },
     { label: '调用密钥', value: info.value.apiKeys > 0 ? `已配置 ${info.value.apiKeys} 个` : '未配置' },
     { label: '启动时间', value: formatTime(info.value.startedAt) },
     { label: '已运行', value: formatUptime(info.value.uptimeSeconds) },

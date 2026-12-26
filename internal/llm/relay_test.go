@@ -58,6 +58,7 @@ func TestEndpointStreams(t *testing.T) {
 	for endpoint, want := range map[Endpoint]bool{
 		EndpointEmbeddings: false, EndpointCompletions: true, EndpointResponses: true, EndpointMessages: true,
 		EndpointRerank: false, EndpointSpeech: false, EndpointTranscription: true, EndpointTranslation: true,
+		EndpointOllamaChat: true, EndpointOllamaGenerate: true, EndpointOllamaEmbed: false, EndpointOllamaShow: false,
 	} {
 		if got := endpoint.Streams(); got != want {
 			t.Errorf("%s.Streams() = %v，期望 %v", endpoint, got, want)

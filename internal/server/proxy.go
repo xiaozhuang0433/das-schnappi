@@ -10,13 +10,14 @@ import (
 	"github.com/xiaozhuang0433/das-schnappi/internal/gateway"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/anthropic"
+	"github.com/xiaozhuang0433/das-schnappi/internal/llm/ollama"
 	"github.com/xiaozhuang0433/das-schnappi/internal/llm/openai"
 	"github.com/xiaozhuang0433/das-schnappi/internal/transform"
 )
 
 // 数据面接口。它和管理接口是两套：挂在根路径的 /v1 下，按 OpenAI 的格式应答，包括错误的格式
 // （/v1/messages 是例外，它是 Anthropic 的写法）。这里是对话、Anthropic 格式的对话和模型列表；
-// 向量、音频这类原样转发的接口见 relay.go。
+// 向量、音频这类原样转发的接口见 relay.go；Ollama 写法的几个（/api/chat 这些，在 /api/ 下）见 ollama.go。
 const (
 	chatCompletionsPath = "/v1/chat/completions"
 	completionsPath     = "/v1/completions"
@@ -28,7 +29,7 @@ const (
 	transcriptionsPath  = "/v1/audio/transcriptions"
 	translationsPath    = "/v1/audio/translations"
 	modelsPath          = "/v1/models"
-	// maxBody 是对话、文本补全、Responses、重排、Anthropic 格式对话和音频请求体的上限。
+	// maxBody 是对话、文本补全、Responses、重排、Anthropic 格式对话、音频和 Ollama 写法的几个接口的请求体上限。
 	// 消息、条目里可以带图片这类内容块（base64 编码的），比纯文本大得多；音频是上传的文件。
 	maxBody = 32 << 20
 	// maxEmbeddingsBody 是向量请求体的上限。一次可以带一批文本。
@@ -72,6 +73,8 @@ const (
 	wireSSE wire = iota
 	// wireOpaque 是原样的字节（语音合成的音频）：类型照上游的写，每读到一段就立即发给调用方。
 	wireOpaque
+	// wireNDJSON 是一行一个 JSON 对象（Ollama 自己的写法）：类型照上游的写（它是 application/x-ndjson），每写出一段就立即发给调用方。
+	wireNDJSON
 )
 
 // replyFormat 是一类应答在入口这一层的写法：应答里的模型名在什么地方、错误怎么写（流开始之前是错误体，开始之后是流里的一条）、
@@ -106,14 +109,25 @@ var (
 	// transcriptionFormat 是转写、翻译的写法：应答里没有模型名；非流式时类型照上游的写；
 	// 流式是事件流，流里的错误是一条数据（data: {"error": …}）
 	transcriptionFormat = replyFormat{errorBody: openai.ErrorBody, streamError: openai.WriteStreamError, upstreamType: true}
+	// ollamaFormat 是 Ollama 自己的写法（/api/chat 这些）：非流式是一个 JSON 对象、流式是一行一个 JSON 对象，模型名都在顶层；
+	// 错误体是 {"error": "说明"}，流里的错误是一行 {"error": …}。流式的应答类型照上游的写，所以用得上 wireNDJSON。
+	ollamaFormat = replyFormat{model: rewriteModel, errorBody: ollama.ErrorBody, streamError: ollama.WriteStreamError, wire: wireNDJSON}
 )
 
 // formatForPath 是一个数据面的地址该用的写法，用在还不知道是哪个接口的地方（没通过密钥校验、没有登记的接口）。
 func formatForPath(path string) replyFormat {
-	if strings.HasPrefix(path, messagesPath) {
+	switch {
+	case isOllamaPath(path):
+		return ollamaFormat
+	case strings.HasPrefix(path, messagesPath):
 		return messagesFormat
 	}
 	return chatFormat
+}
+
+// isOllamaPath 报告一个地址是不是开放了的 Ollama 写法的接口（见 ollamaPaths）。
+func isOllamaPath(path string) bool {
+	return slices.Contains(ollamaPaths, path)
 }
 
 // readBody 读出请求体，上限是 limit 个字节。读不出来、或者超了上限时，返回的是可以直接交给调用方的错误。
@@ -134,8 +148,8 @@ func readBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, erro
 // 非流式时上游的应答体原样写给调用方。
 // 流式时上游每写出一段，就立即原样写给调用方。响应头推迟到写出第一段时才发：如果上游在开工之前就出了错（比如找不到模型），
 // 还能用正常的状态码返回错误。经路由转发时前面失败的目标会被换掉，所以去向也要等到这时才定得下来。
-// 收尾（对话、文本补全是结束标记 data: [DONE]，Responses 是一个事件）是上游写的，原样带回来；流中途出了错时不再有收尾，改成写一条错误
-// （应答是音频的语音合成除外：流里写不进错误，直接断开连接）。
+// 收尾（对话、文本补全是结束标记 data: [DONE]，Responses 是一个事件，Ollama 的写法是 done 为 true 的那一行）是上游写的，原样带回来；
+// 流中途出了错时不再有收尾，改成写一条错误（应答是音频的语音合成除外：流里写不进错误，直接断开连接）。
 //
 // format 说明这类应答怎么改写模型名、出错时怎么在流里写错误、流式的应答是什么样子。
 // model 是调用方请求的模型名：经路由转发时，应答里的模型名要换回它。
@@ -152,9 +166,9 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFor
 		s.forwardHeaders(w, call, requestID(r.Context()))
 		header := w.Header()
 		if format.wire == wireOpaque {
-			header.Set("Content-Type", upstreamType(call))
+			header.Set("Content-Type", upstreamType(call, "application/octet-stream"))
 		} else {
-			header.Set("Content-Type", "text/event-stream; charset=utf-8")
+			header.Set("Content-Type", streamContentType(call, format.wire))
 			header.Set("Cache-Control", "no-cache")
 			// 让 nginx 这类反向代理不要缓冲这个响应
 			header.Set("X-Accel-Buffering", "no")
@@ -184,7 +198,7 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFor
 		s.forwardHeaders(w, call, requestID(r.Context()))
 		if format.upstreamType {
 			// 应答不一定是 JSON（转写的 text、srt 这些格式）：原样交回，类型照上游的写
-			w.Header().Set("Content-Type", upstreamType(call))
+			w.Header().Set("Content-Type", upstreamType(call, "application/octet-stream"))
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write(reply)
 			return
@@ -193,12 +207,21 @@ func (s *Server) respond(w http.ResponseWriter, r *http.Request, format replyFor
 	}
 }
 
-// upstreamType 取一个应答的类型：照上游的写（适配器记在 Call.ReplyType 上）。上游没有说明时按二进制的内容算。
-func upstreamType(call *gateway.Call) string {
+// upstreamType 取一个应答的类型：照上游的写（适配器记在 Call.ReplyType 上）。上游没有说明时是 fallback。
+func upstreamType(call *gateway.Call, fallback string) string {
 	if call != nil && call.ReplyType != "" {
 		return call.ReplyType
 	}
-	return "application/octet-stream"
+	return fallback
+}
+
+// streamContentType 是流式应答的 Content-Type。事件流是 text/event-stream；
+// Ollama 自己的写法（一行一个 JSON 对象）照上游的写——它一般是 application/x-ndjson，只把模型加载起来的请求回的是一个 JSON 对象。
+func streamContentType(call *gateway.Call, w wire) string {
+	if w == wireNDJSON {
+		return upstreamType(call, "application/x-ndjson")
+	}
+	return "text/event-stream; charset=utf-8"
 }
 
 // rewriteModel 把应答里的模型名换回调用方请求的名字。

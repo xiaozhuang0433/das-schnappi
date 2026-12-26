@@ -196,10 +196,12 @@ func (s *Server) withLogin(next http.Handler) http.Handler {
 // withSameOrigin 拒绝浏览器从别的站点发起的写请求（CSRF）。
 // 登录靠 Cookie，浏览器会自动带上，所以写接口要确认发起请求的页面是本站的。
 // 非浏览器客户端不带 Origin，不受影响。
+// 只管管理接口（/api/ 下除了数据面的那几个）：数据面接口靠调用密钥，不靠 Cookie，浏览器里的客户端带上密钥从别的站点来调是正常的用法，
+// /v1/ 下的本来就不在这条规则里。
 func withSameOrigin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		isRead := r.Method == http.MethodGet || r.Method == http.MethodHead || r.Method == http.MethodOptions
-		if !isRead && strings.HasPrefix(r.URL.Path, "/api/") {
+		if !isRead && strings.HasPrefix(r.URL.Path, "/api/") && !isDataPlane(r.URL.Path) {
 			if origin := r.Header.Get("Origin"); origin != "" && !sameOrigin(origin, r.Host) {
 				writeJSON(w, http.StatusForbidden, errorBody{Message: "不接受跨站请求"})
 				return

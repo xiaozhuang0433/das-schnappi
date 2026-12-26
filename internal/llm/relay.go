@@ -27,6 +27,16 @@ const (
 	EndpointTranscription Endpoint = "transcription"
 	// EndpointTranslation 是语音翻译接口（POST /v1/audio/translations）：上传一个音频文件，交回译成英文的文字。
 	EndpointTranslation Endpoint = "translation"
+
+	// 下面四个是 Ollama 写法的接口，给只会说 Ollama 格式的客户端用。上游是 Ollama 时两边是同一种写法。
+	// EndpointOllamaChat 是对话（POST /api/chat）。它的 messages 不做结构转换：原样带给上游，规则要不要管它还等定。
+	EndpointOllamaChat Endpoint = "ollama/chat"
+	// EndpointOllamaGenerate 是生成（POST /api/generate）：给一段提示，模型接着往下写。
+	EndpointOllamaGenerate Endpoint = "ollama/generate"
+	// EndpointOllamaEmbed 是向量（POST /api/embed）。它不是流式的。
+	EndpointOllamaEmbed Endpoint = "ollama/embed"
+	// EndpointOllamaShow 是查一个模型的详情（POST /api/show）。它不是流式的。
+	EndpointOllamaShow Endpoint = "ollama/show"
 )
 
 // Name 是这个接口在说明文字里的叫法，如「向量」。
@@ -48,6 +58,14 @@ func (e Endpoint) Name() string {
 		return "语音转文字接口"
 	case EndpointTranslation:
 		return "语音翻译接口"
+	case EndpointOllamaChat:
+		return "Ollama 写法的对话接口"
+	case EndpointOllamaGenerate:
+		return "Ollama 写法的生成接口"
+	case EndpointOllamaEmbed:
+		return "Ollama 写法的向量接口"
+	case EndpointOllamaShow:
+		return "Ollama 写法的模型详情接口"
 	}
 	return string(e)
 }
@@ -55,7 +73,11 @@ func (e Endpoint) Name() string {
 // Streams 报告这个接口的应答能不能是流式的。不能的接口不看请求里的 stream，原样带给上游。
 // 语音合成的应答是音频，一律读到多少交多少，不看 stream；它这里算不能流式的。
 func (e Endpoint) Streams() bool {
-	return e != EndpointEmbeddings && e != EndpointRerank && e != EndpointSpeech
+	switch e {
+	case EndpointEmbeddings, EndpointRerank, EndpointSpeech, EndpointOllamaEmbed, EndpointOllamaShow:
+		return false
+	}
+	return true
 }
 
 // RelayRequest 是一次原样转发请求的中间格式。和对话请求一样，网关只看模型名（用来选去处）和 stream；
@@ -66,6 +88,7 @@ type RelayRequest struct {
 	// Model 是模型名。
 	Model string
 	// Stream 为 true 时上游按流式应答。不是流式的接口（见 Streams）不看这一项。
+	// 取的是「这次请求算不算流式」：请求里没写 stream 时，按入口协议的默认值算（OpenAI 是不流式，Ollama 的对话和生成是流式）。
 	Stream bool
 	// Fields 是请求里全部的顶层字段，原样保留。
 	Fields map[string]json.RawMessage

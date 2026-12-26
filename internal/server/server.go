@@ -1,5 +1,6 @@
 // Package server 是网关的 HTTP 服务：控制台的页面、管理接口和登录，
-// 以及给调用方用的数据面接口：OpenAI 兼容的（对话、向量、音频、模型列表，/v1/…），和 Anthropic 写法的对话（/v1/messages）。
+// 以及给调用方用的数据面接口：OpenAI 兼容的（对话、向量、音频、模型列表，/v1/…）、Anthropic 写法的对话（/v1/messages），
+// 和 Ollama 写法的几个（/api/chat、/api/tags 这些，见 ollama.go）。
 package server
 
 import (
@@ -97,6 +98,17 @@ func New(opts Options) *Server {
 	mux.HandleFunc("POST "+translationsPath, s.handleTranslation)
 	mux.HandleFunc("POST "+embeddingsPath, s.handleEmbeddings)
 	mux.HandleFunc("GET "+modelsPath, s.handleModels)
+	// Ollama 写法的接口（在 /api/ 下，是数据面的）：给只会说 Ollama 格式的客户端用。
+	// 它们比下面 /api/ 的兜底具体，优先匹配；Ollama 自己给 /api/tags、/api/version 登记了 HEAD，这里一样
+	mux.HandleFunc("POST "+ollamaChatPath, s.handleOllamaChat)
+	mux.HandleFunc("POST "+ollamaGeneratePath, s.handleOllamaGenerate)
+	mux.HandleFunc("POST "+ollamaEmbedPath, s.handleOllamaEmbed)
+	mux.HandleFunc("POST "+ollamaShowPath, s.handleOllamaShow)
+	mux.HandleFunc("GET "+ollamaTagsPath, s.handleOllamaTags)
+	mux.HandleFunc("HEAD "+ollamaTagsPath, s.handleOllamaTags)
+	mux.HandleFunc("GET "+ollamaVersionPath, s.handleOllamaVersion)
+	mux.HandleFunc("HEAD "+ollamaVersionPath, s.handleOllamaVersion)
+	mux.HandleFunc("GET "+ollamaPsPath, s.handleOllamaPs)
 	// 一个模型的详情。模型名里可以带斜杠，所以写成通配到结尾；它比下面 /v1/ 的兜底具体，优先匹配
 	mux.HandleFunc("GET "+modelsPath+"/{model...}", s.handleModel)
 	// /v1/ 下没有登记的接口：回 OpenAI 格式的 404，不落到控制台页面
@@ -128,15 +140,16 @@ func New(opts Options) *Server {
 	mux.HandleFunc("GET "+rulesPath, s.handleRules)
 	mux.HandleFunc("POST "+rulesPreviewPath, s.handleRulesPreview)
 	mux.HandleFunc("GET "+rulesRecordsPath, s.handleRulesRecords)
-	// 管理接口没有命中的路径统一回 JSON 404，不落到控制台页面的兜底。
+	// /api/ 下没有登记的接口（管理接口没命中的、Ollama 写法里没有开放的，比如 /api/pull）统一回 JSON 404，不落到控制台页面的兜底。
 	// 这一条和下面的 "/" 都不限定方法：ServeMux 不允许「限定方法但路径更宽」与「路径更窄但不限方法」的两条规则并存
 	mux.HandleFunc("/api/", handleAPINotFound)
 	// 其余地址交给控制台（单页应用）。之后的数据面接口（如 /v1/chat/completions）挂在根路径下，
 	// 注册之后比这条更具体，自然优先
 	mux.Handle("/", spaHandler(opts.Web))
 
-	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求 → 校验登录会话（管理接口）→ 校验调用密钥（数据面接口）→ 路由。
-	// 改配置的接口都在 /api/v1 下，所以也在这条链里：要求登录、拒绝跨站的写请求
+	// 从外到内：访问日志 → panic 恢复 → 拦跨站写请求（只管管理接口）→ 校验登录会话（管理接口）→ 校验调用密钥（数据面接口）→ 路由。
+	// 改配置的接口都在 /api/v1 下，所以也在这条链里：要求登录、拒绝跨站的写请求。
+	// 数据面接口（/v1/ 下和 Ollama 写法的那几个）靠调用密钥，不靠 Cookie，拦跨站的那一层不管它们
 	s.handler = s.withLogging(s.withRecovery(withSameOrigin(s.withLogin(s.withAPIKey(mux)))))
 	return s
 }

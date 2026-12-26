@@ -88,7 +88,8 @@ func (s *Server) relayUpload(w http.ResponseWriter, r *http.Request, endpoint ll
 }
 
 // relay 把解析好的原样转发的请求交给网关，把应答写给调用方。
-// 流式与否看请求，只有一处例外：语音合成的应答是音频，一律读到多少交多少（见 replyFormat 的 wire）。
+// 流式与否看请求（Ollama 写法的对话、生成没写 stream 时就是流式，解析请求时已经算进去了），
+// 只有一处例外：语音合成的应答是音频，一律读到多少交多少（见 replyFormat 的 wire）。
 func (s *Server) relay(w http.ResponseWriter, r *http.Request, format replyFormat, req *llm.RelayRequest) {
 	s.respond(w, r, format, req.Model, req.Stream || format.wire == wireOpaque, func(emit func(*gateway.Call, []byte) error) (*gateway.Call, error) {
 		return s.gateway.Relay(r.Context(), req, requestID(r.Context()), emit)
@@ -106,6 +107,8 @@ func formatFor(endpoint llm.Endpoint) replyFormat {
 		return speechFormat
 	case llm.EndpointTranscription, llm.EndpointTranslation:
 		return transcriptionFormat
+	case llm.EndpointOllamaChat, llm.EndpointOllamaGenerate, llm.EndpointOllamaEmbed, llm.EndpointOllamaShow:
+		return ollamaFormat
 	}
 	return chatFormat
 }

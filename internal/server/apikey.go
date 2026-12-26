@@ -12,6 +12,7 @@ const dataPlanePrefix = "/v1/"
 
 // withAPIKey 要求数据面的请求带着有效的调用密钥，数据面见 isDataPlane。
 // 密钥放在 Authorization: Bearer <密钥> 里；Anthropic 写法的接口（/v1/messages…）也认 x-api-key，Anthropic 的 SDK 是这么放的。
+// Ollama 自己不鉴权，它的客户端有配密钥的也是放在 Bearer 里，所以 Ollama 写法的几个接口没有别的写法。
 // 一个密钥都没有时不启用校验，直接放行。
 func (s *Server) withAPIKey(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -30,9 +31,9 @@ func (s *Server) withAPIKey(next http.Handler) http.Handler {
 }
 
 // isDataPlane 报告一个地址是不是数据面的接口：给调用方用的，靠调用密钥鉴权，和控制台的登录是两套。
-// 现在是 /v1/ 下的全部（含 Anthropic 写法的 /v1/messages）。
+// 是 /v1/ 下的全部（含 Anthropic 写法的 /v1/messages），和开放了的 Ollama 写法的那几个接口（/api/chat 这些，见 ollamaPaths）。
 func isDataPlane(path string) bool {
-	return strings.HasPrefix(path, dataPlanePrefix)
+	return strings.HasPrefix(path, dataPlanePrefix) || isOllamaPath(path)
 }
 
 // dataPlaneToken 取出调用方带的密钥：Authorization: Bearer <令牌>。Anthropic 写法的接口没有这个头时也看 x-api-key。

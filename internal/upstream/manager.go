@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"sync"
@@ -96,6 +97,20 @@ func (m *Manager) ListModels(ctx context.Context, id string) ([]Model, error) {
 		return nil, err
 	}
 	return provider.ListModels(ctx, u)
+}
+
+// LoadedModels 向上游实时拉取「此刻加载着的模型」（Ollama 的 /api/ps），每一项是上游原样的条目。
+// 没有这个 id 对应的配置时返回 ErrNotFound；这类上游不报加载着的模型时返回 ErrUnsupported。
+func (m *Manager) LoadedModels(ctx context.Context, id string) ([]json.RawMessage, error) {
+	u, provider, err := m.resolve(id)
+	if err != nil {
+		return nil, err
+	}
+	lister, ok := provider.(LoadedLister)
+	if !ok {
+		return nil, fmt.Errorf("%w: 上游 %q 的类型 %q 不报加载着的模型", ErrUnsupported, id, u.Type)
+	}
+	return lister.LoadedModels(ctx, u)
 }
 
 // resolve 按 id 找到上游和它的适配器。

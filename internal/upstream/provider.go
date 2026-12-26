@@ -2,6 +2,7 @@ package upstream
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"time"
 
@@ -37,14 +38,22 @@ func ChatProviderFor(u Upstream) (ChatProvider, bool) {
 	return chat, ok
 }
 
+// LoadedLister 是能报出「此刻加载着的模型」的上游适配器（Ollama 的 GET /api/ps）。不是每类上游都有这个信息。
+type LoadedLister interface {
+	// LoadedModels 返回上游此刻加载着的模型，每一项是上游原样的条目（网关不解释它，原样交给调用方）。
+	// 一个都没加载时是空的切片。
+	LoadedModels(ctx context.Context, u Upstream) ([]json.RawMessage, error)
+}
+
 // Sink 是适配器交出应答的口：原样转发的请求（RelayProvider）用它。
 type Sink struct {
 	// Chunk 交出一段应答。非流式时是完整的应答体，交一次；流式时每读到一段交一次，读到哪里交到哪里。
 	// 返回错误（调用方已经断开）时适配器要立即停止，并把这个错误原样返回。
 	Chunk func(chunk []byte) error
 	// Type 说明应答是什么类型（Content-Type 的值），在交出第一段应答之前调用。
-	// 只有应答不是 JSON 对象的接口用得上（转写出来的文字、语音合成的音频）：这些应答原样交回，类型也只能照上游的写。
-	// 应答是 JSON 对象或者事件流的接口不用调用，类型由入口那一层按入口协议决定。
+	// 用得上的是应答原样交回、类型只能照上游的写的接口：应答不是 JSON 对象的（转写出来的文字、语音合成的音频），
+	// 和 Ollama 自己写法的事件流（一般是 application/x-ndjson，只把模型加载起来的请求回的是一个 JSON 对象）。
+	// 其余的接口不用调用，类型由入口那一层按入口协议决定。
 	Type func(contentType string)
 }
 

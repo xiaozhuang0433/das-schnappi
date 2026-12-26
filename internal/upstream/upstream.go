@@ -14,8 +14,8 @@ import (
 
 // 上游类型。新增一种上游时在这里加常量，并在 providers 里登记它的适配器。
 const (
-	// TypeOllama 是 Ollama：探测、列模型走它自己的接口（/api/version、/api/tags），
-	// 对话、文本补全、Responses 和向量走它的 OpenAI 兼容接口（/v1/…）。
+	// TypeOllama 是 Ollama：探测、列模型、查加载着的模型走它自己的接口（/api/version、/api/tags、/api/ps），
+	// 对话、文本补全、Responses 和向量走它的 OpenAI 兼容接口（/v1/…）；Ollama 写法的入口（/api/chat 这些）走它同名的接口。
 	TypeOllama = "ollama"
 )
 
@@ -57,6 +57,9 @@ type Model struct {
 	SizeBytes int64 `json:"sizeBytes,omitempty"`
 	// ModifiedAt 是模型的修改时间，上游没有给出时为零值。
 	ModifiedAt time.Time `json:"modifiedAt,omitzero"`
+	// Raw 是这个模型在上游的模型列表里的原样条目（Ollama 的 /api/tags 里的一项），是一个 JSON 对象的文本，
+	// Ollama 写法的模型列表原样交回时用它。上游没有给时为空。它不进管理接口的应答：管理接口只认上面整理过的字段。
+	Raw string `json:"-"`
 }
 
 // Status 是探测一个上游的结果。

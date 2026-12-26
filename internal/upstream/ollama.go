@@ -13,8 +13,9 @@ import (
 	"time"
 )
 
-// ollamaProvider 和 Ollama 通信。探测、列模型走它自己的接口（/api/version、/api/tags），
-// 数据面（对话、向量）走它的 OpenAI 兼容接口（/v1/…），见 ollama_openai.go。
+// ollamaProvider 和 Ollama 通信。探测、列模型、查加载着的模型走它自己的接口（/api/version、/api/tags、/api/ps），
+// 数据面（对话、向量）走它的 OpenAI 兼容接口（/v1/…），见 ollama_openai.go；Ollama 自己写法的那几个入口（/api/chat 这些）
+// 走它同名的接口，登记在同一张表里。
 type ollamaProvider struct {
 	// client 用于探测、列模型这类很快的管理请求，带超时。
 	client *http.Client
@@ -35,7 +36,15 @@ func (p *ollamaProvider) Check(ctx context.Context, u Upstream) (Status, error) 
 
 func (p *ollamaProvider) ListModels(ctx context.Context, u Upstream) ([]Model, error) {
 	var body struct {
-		Models []struct {
+		Models []json.RawMessage `json:"models"`
+	}
+	if err := p.get(ctx, u, "/api/tags", &body); err != nil {
+		return nil, err
+	}
+
+	models := make([]Model, 0, len(body.Models))
+	for _, entry := range body.Models {
+		var m struct {
 			Name       string `json:"name"`
 			Model      string `json:"model"`
 			ModifiedAt string `json:"modified_at"`
@@ -46,14 +55,12 @@ func (p *ollamaProvider) ListModels(ctx context.Context, u Upstream) ([]Model, e
 				ParameterSize     string   `json:"parameter_size"`
 				QuantizationLevel string   `json:"quantization_level"`
 			} `json:"details"`
-		} `json:"models"`
-	}
-	if err := p.get(ctx, u, "/api/tags", &body); err != nil {
-		return nil, err
-	}
-
-	models := make([]Model, 0, len(body.Models))
-	for _, m := range body.Models {
+		}
+		// 条目逐个解析（不是整个应答一次解析完）：每个条目的原样写法要留着，见 Model.Raw。
+		// 有条目不是对象的，说明应答不合规矩
+		if err := json.Unmarshal(entry, &m); err != nil {
+			return nil, badResponse(fmt.Sprintf("/api/tags 的响应不是预期的格式: %v", err))
+		}
 		// 新版本用 model，早期只有 name；两个都没有的条目没法调用，跳过
 		name := m.Model
 		if name == "" {
@@ -70,9 +77,21 @@ func (p *ollamaProvider) ListModels(ctx context.Context, u Upstream) ([]Model, e
 			Quantization:  m.Details.QuantizationLevel,
 			SizeBytes:     m.Size,
 			ModifiedAt:    parseTime(m.ModifiedAt),
+			Raw:           string(entry),
 		})
 	}
 	return models, nil
+}
+
+// LoadedModels 返回上游此刻加载在内存里的模型（GET /api/ps），每一项是上游原样的条目。一个都没加载时是空的切片。
+func (p *ollamaProvider) LoadedModels(ctx context.Context, u Upstream) ([]json.RawMessage, error) {
+	var body struct {
+		Models []json.RawMessage `json:"models"`
+	}
+	if err := p.get(ctx, u, "/api/ps", &body); err != nil {
+		return nil, err
+	}
+	return body.Models, nil
 }
 
 // get 请求上游的一个接口，并把 JSON 响应解析进 v。

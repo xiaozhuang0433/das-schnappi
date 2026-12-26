@@ -116,9 +116,82 @@ func TestOllamaProvider_ListModels(t *testing.T) {
 		got, exp := models[i], want[i]
 		// 解析出来的时间带的是未命名的时区，和这里构造的命名时区不能用 == 比，统一换成 UTC 再比
 		got.ModifiedAt, exp.ModifiedAt = got.ModifiedAt.UTC(), exp.ModifiedAt.UTC()
+		// 原样的条目单独看：整理过的字段和原来一样，条目本身是上游那一项的原样写法
+		raw := got.Raw
+		got.Raw = ""
 		if got != exp {
 			t.Errorf("第 %d 个模型 = %+v\n期望 %+v", i+1, got, exp)
 		}
+		var entry struct {
+			Name  string `json:"name"`
+			Model string `json:"model"`
+		}
+		if err := json.Unmarshal([]byte(raw), &entry); err != nil || (entry.Model != "" && entry.Model != exp.ID) || (entry.Model == "" && entry.Name != exp.ID) {
+			t.Errorf("第 %d 个模型的原样条目不对: %q（%v）", i+1, raw, err)
+		}
+	}
+	// 原样的条目连里面的写法都照抄，不重新编码：只有 name 的旧写法、没见过的字段、字段之间的空白都留着
+	if raw := models[2].Raw; raw != `{"name": "legacy:latest", "size": 12, "details": {"families": ["mistral"]}}` {
+		t.Errorf("第 3 个模型的原样条目 = %q", raw)
+	}
+	if !strings.Contains(models[0].Raw, `"parameter_size": "7.6B"`) || !strings.Contains(models[0].Raw, `"digest"`) {
+		t.Errorf("第 1 个模型的原样条目应带着网关不解释的字段，实际 %q", models[0].Raw)
+	}
+}
+
+// TestOllamaProvider_ListModelsBadEntry：有条目不是对象时整个应答按格式不对处理，不悄悄少一个模型。
+func TestOllamaProvider_ListModelsBadEntry(t *testing.T) {
+	for _, body := range []string{`{"models":["qwen3.5:9b"]}`, `{"models":[{"name":"a"},42]}`, `{"models":{"a":{}}}`} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(body))
+		}))
+		u := Upstream{ID: "fake", Type: TypeOllama, BaseURL: srv.URL}
+		_, err := (&ollamaProvider{client: srv.Client()}).ListModels(context.Background(), u)
+		srv.Close()
+		if err == nil || !errors.Is(err, ErrBadResponse) {
+			t.Errorf("%s：应报应答格式不对，实际 %v", body, err)
+		}
+	}
+}
+
+// TestOllamaProvider_LoadedModels：/api/ps 的每个条目原样留着（里面的字段网关不解释）。
+func TestOllamaProvider_LoadedModels(t *testing.T) {
+	mux := http.NewServeMux()
+	var gotMethod, gotAccept string
+	mux.HandleFunc("/api/ps", func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotAccept = r.Method, r.Header.Get("Accept")
+		_, _ = w.Write([]byte("{\"models\": [{\"name\": \"qwen3.5:9b\", \"size_vram\": 1, \"future_field\": [1, 2]},\n" +
+			"{\"name\": \"bge-m3:latest\"}]}"))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	u := Upstream{ID: "fake", Type: TypeOllama, BaseURL: srv.URL}
+
+	loaded, err := (&ollamaProvider{client: srv.Client()}).LoadedModels(context.Background(), u)
+
+	if err != nil {
+		t.Fatalf("LoadedModels() 报错: %v", err)
+	}
+	if gotMethod != http.MethodGet || gotAccept != "application/json" {
+		t.Errorf("应是不带请求体的 GET、要 JSON，实际 %s、Accept %s", gotMethod, gotAccept)
+	}
+	want := []string{`{"name": "qwen3.5:9b", "size_vram": 1, "future_field": [1, 2]}`, `{"name": "bge-m3:latest"}`}
+	if len(loaded) != len(want) {
+		t.Fatalf("得到 %d 项，期望 %d 项: %s", len(loaded), len(want), loaded)
+	}
+	for i := range want {
+		if string(loaded[i]) != want[i] {
+			t.Errorf("第 %d 项 = %s，期望 %s", i+1, loaded[i], want[i])
+		}
+	}
+
+	// 一个都没加载：空的切片，不是 nil
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"models":[]}`))
+	}))
+	defer srv2.Close()
+	if loaded, err := (&ollamaProvider{client: srv2.Client()}).LoadedModels(context.Background(), Upstream{ID: "fake", Type: TypeOllama, BaseURL: srv2.URL}); err != nil || loaded == nil || len(loaded) != 0 {
+		t.Errorf("没加载模型时应返回空的切片，实际 %#v, %v", loaded, err)
 	}
 }
 

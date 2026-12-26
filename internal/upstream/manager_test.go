@@ -194,3 +194,17 @@ func TestManager_Replace(t *testing.T) {
 		t.Errorf("没有上游时应返回空列表而不是 nil，实际 %#v", list)
 	}
 }
+
+func TestManager_LoadedModels(t *testing.T) {
+	m, err := NewManager([]Upstream{{ID: "a", Type: TypeOllama, BaseURL: "http://127.0.0.1:1"}})
+	if err != nil {
+		t.Fatalf("NewManager() 报错: %v", err)
+	}
+	if _, err := m.LoadedModels(context.Background(), "nope"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("没有这个 id 时应返回 ErrNotFound，实际 %v", err)
+	}
+	// 连不上：原样返回适配器的错误
+	if _, err := m.LoadedModels(context.Background(), "a"); !errors.Is(err, ErrUnreachable) {
+		t.Errorf("连不上时应返回 ErrUnreachable，实际 %v", err)
+	}
+}

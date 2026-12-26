@@ -18,6 +18,7 @@ import (
 // 数据面走 Ollama 的 OpenAI 兼容接口（/v1/chat/completions、/v1/completions、/v1/responses、/v1/embeddings、/v1/audio/… 这些）：
 // 请求和应答都是 OpenAI 的格式（/v1/messages 是 Anthropic 的格式，也在那里）。
 // 网关把请求原样发过去（只换模型名，对话还换成转换之后的消息），应答原样交回来，不解释它。
+// Ollama 自己写法的那几个入口（/api/chat、/api/generate、/api/embed、/api/show）走它同名的接口，登记在同一张表里，做法完全一样。
 // 探测、列模型这些管理接口仍然走 Ollama 自己的接口（/api/version、/api/tags），拿得到版本号和模型的详细信息。
 
 // modelClient 是数据面请求用的 client：要等模型加载、生成可能要几分钟，不设整体超时，由请求的 ctx 控制。
@@ -45,6 +46,7 @@ func (p *ollamaProvider) Chat(ctx context.Context, u Upstream, req *llm.ChatRequ
 }
 
 // Supports 报告 Ollama 有没有 endpoint 这个接口：relayTargets 里登记了的才有（比如它有向量、没有重排）。
+// Ollama 自己写法的四个接口（/api/chat 这些）只有 Ollama 有：别的类型的上游对它们一律是不支持（501）。
 func (p *ollamaProvider) Supports(endpoint llm.Endpoint) bool {
 	_, ok := relayTargets[endpoint]
 	return ok
@@ -53,6 +55,7 @@ func (p *ollamaProvider) Supports(endpoint llm.Endpoint) bool {
 // Relay 把向量、文本补全、Responses、转写这类原样转发的请求发给上游：只把模型名换成上游那边的，其余的原样发过去；
 // 应答交给 sink（入口协议的格式，原样），网关不解释它。出错的分类和 Chat 一样。
 // Ollama 没有登记的接口（比如重排）不发请求，返回 ErrUnsupported；网关平时先问 Supports，走不到这里。
+// 应答的类型要照上游的写的接口（语音合成的音频、Ollama 自己写法的事件流）在交出第一段之前调用 sink.Type 说明。
 func (p *ollamaProvider) Relay(ctx context.Context, u Upstream, req *llm.RelayRequest, sink Sink) error {
 	target, ok := relayTargets[req.Endpoint]
 	if !ok {
@@ -105,15 +108,22 @@ var relayTargets = map[llm.Endpoint]upstreamTarget{
 	llm.EndpointSpeech:        {path: "/v1/audio/speech", what: "语音合成的应答", reply: bytesReply},
 	llm.EndpointTranscription: {path: "/v1/audio/transcriptions", what: "转写的应答", reply: textReply, format: transcriptStream},
 	llm.EndpointTranslation:   {path: "/v1/audio/translations", what: "翻译的应答", reply: textReply, format: transcriptStream},
+
+	// Ollama 自己的写法：上游也是 Ollama，走它同名的接口。对话和生成的应答是一行一个 JSON 对象（见 ndjsonStream）。
+	llm.EndpointOllamaChat:     {path: "/api/chat", what: "对话的应答", format: ndjsonStream},
+	llm.EndpointOllamaGenerate: {path: "/api/generate", what: "生成的应答", format: ndjsonStream},
+	llm.EndpointOllamaEmbed:    {path: "/api/embed", what: "向量的应答"},
+	llm.EndpointOllamaShow:     {path: "/api/show", what: "模型详情的应答"},
 }
 
 // post 把请求体发给上游的一个数据面接口，返回状态码为 200 的响应（调用方负责关闭）。contentType 是请求体的类型。
-// 同时告诉上游要什么样的应答：流式请求要事件流，语音合成什么都要（应答是音频），其余的要 JSON。
+// 同时告诉上游要什么样的应答：流式请求要这种流（事件流，或者 Ollama 自己的一行一个 JSON 对象），
+// 语音合成什么都要（应答是音频），其余的要 JSON。
 func (p *ollamaProvider) post(ctx context.Context, u Upstream, target upstreamTarget, body []byte, contentType string, stream bool) (*http.Response, error) {
 	accept := "application/json"
 	switch {
 	case stream:
-		accept = "text/event-stream"
+		accept = target.format.accept
 	case target.reply == bytesReply:
 		accept = "*/*"
 	}
@@ -136,6 +146,11 @@ func relayReply(ctx context.Context, resp *http.Response, stream bool, target up
 		return relayBytes(ctx, resp.Body, sink.Chunk)
 	}
 	if stream {
+		if target.format.upstreamType {
+			// 这种流的类型照上游的写：Ollama 一般回 application/x-ndjson，
+			// 只把模型加载起来的请求（不带消息的对话）回的是一个 JSON 对象，类型是 application/json
+			sink.typed(replyTypeOf(resp))
+		}
 		return relayStream(ctx, resp.Body, sink.Chunk, target.format)
 	}
 	if target.reply == jsonReply {
@@ -204,14 +219,26 @@ type streamFormat struct {
 	// namedEvents 为 true 表示每个事件带一行 event: <类型>（Responses 是这样）。这一行先攒着不交，
 	// 等它的数据行看过、确认不是上游报的错，再一起交出去：上游一上来就在流里报错时，这样才什么都没交出去，路由可以换目标。
 	namedEvents bool
+	// offStream 看流的第一行，认出「上游根本没按这种流的写法应答」（网页、一个普通的 JSON 应答）；认出来了返回错误。
+	// 每一行都同样看的写法（一行一个 JSON 对象）不需要单独看第一行，留空。
+	offStream func(line []byte) error
+	// accept 是请求这种流时在 Accept 里写的类型。
+	accept string
+	// upstreamType 为 true 表示流式应答的类型照上游的写（见 Sink.Type）。
+	upstreamType bool
 }
+
+// sseAccept 是请求事件流时在 Accept 里写的类型。
+const sseAccept = "text/event-stream"
 
 // dataStream 是对话、文本补全的事件流：一行一行 data: {…}，以 data: [DONE] 收尾，错误是 data: {"error": …}。
 var dataStream = streamFormat{
 	inspect: func(line []byte) (bool, error) {
 		return bytes.Equal(bytes.TrimSpace(line), []byte("data: [DONE]")), streamError(line)
 	},
-	missing: "上游的流在没有结束标记的情况下就断了",
+	missing:   "上游的流在没有结束标记的情况下就断了",
+	offStream: offStreamError,
+	accept:    sseAccept,
 }
 
 // namedEventStream 是「每个事件带一行 event: <类型>」的事件流：每个事件是 event: <类型> 加一行 data: {"type": <类型>, …}，
@@ -262,6 +289,8 @@ func namedEventStream(missing string, terminal ...string) streamFormat {
 		},
 		missing:     missing,
 		namedEvents: true,
+		offStream:   offStreamError,
+		accept:      sseAccept,
 	}
 }
 
@@ -275,6 +304,36 @@ var messageStream = namedEventStream("上游的流在没有 message_stop 这个�
 // transcriptStream 是转写、翻译的事件流：一行一个 data: {"type": "transcript.text.delta", …}，以 transcript.text.done 收尾
 // （有的上游每个事件前面还带一行 event: <类型>）。上游出错时是一个 error 事件，或者一条带 error 字段的数据。
 var transcriptStream = namedEventStream("上游的流在没有 transcript.text.done 这个收尾事件的情况下就断了", "transcript.text.done")
+
+// ndjsonStream 是 Ollama 自己的写法（/api/chat、/api/generate）：一行一个 JSON 对象，前面没有 data:，
+// 以带 done: true 的一行收尾，没有别的结束标记。上游在流里报错是其中一行带着顶层的 error 字段。
+// 每一行都同样看（没有单独的第一行检查）：流式请求的应答也可能就是一个 JSON 对象——只把模型加载起来的对话请求就是这样，
+// 它带着 done: true，也是一行。
+var ndjsonStream = streamFormat{
+	inspect: func(line []byte) (bool, error) {
+		object := bytes.TrimSpace(line)
+		if len(object) == 0 {
+			// 空行：原样交出去，不看
+			return false, nil
+		}
+		if object[0] != '{' || !json.Valid(object) {
+			return false, badResponse("上游没有按一行一个 JSON 对象应答")
+		}
+		if message, failed := errorIn(object); failed {
+			return false, &Error{Kind: ErrUpstream, UpstreamMessage: message, Message: "上游的流里是一条错误: " + message}
+		}
+		var probe struct {
+			Done *bool `json:"done"`
+		}
+		if json.Unmarshal(object, &probe) == nil && probe.Done != nil && *probe.Done {
+			return true, nil
+		}
+		return false, nil
+	},
+	missing:      "上游的流在没有 done 为 true 的那一行的情况下就断了",
+	accept:       "application/x-ndjson",
+	upstreamType: true,
+}
 
 // upstreamSays 构造一个「上游在流里报了错」的错误；message 是上游给的说明，没有时说它没给。
 func upstreamSays(prefix, message string) error {
@@ -309,8 +368,10 @@ func relayStream(ctx context.Context, resp io.Reader, emit func(chunk []byte) er
 		if len(line) > 0 {
 			if first {
 				first = false
-				if failure := offStreamError(line); failure != nil {
-					return failure
+				if format.offStream != nil {
+					if failure := format.offStream(line); failure != nil {
+						return failure
+					}
 				}
 			}
 			ended, failure := format.inspect(line)
